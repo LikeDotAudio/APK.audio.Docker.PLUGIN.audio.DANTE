@@ -1,0 +1,199 @@
+{
+  "dante_channels_Console": {
+    "type": "OcaBin",
+    "id": "50.100.21.2",
+    "geometry": {
+      "anchor": "NSEW"
+    },
+    "behavior": {
+      "overflow_ns": "auto",
+      "overflow_ew": "auto",
+      "fluid_ew": true
+    },
+    "description": {
+      "En": "Dante channel — ${model}",
+      "Fr": "Dante channel — ${model}",
+      "De": "Dante channel — ${model}",
+      "Es": "Dante channel — ${model}"
+    },
+    "blocks": {
+      "Identity": {
+        "type": "OcaBlock",
+        "description": {
+          "En": "Dante channel",
+          "Fr": "Identité",
+          "De": "Identität",
+          "Es": "Identidad",
+          "show_label": true
+        },
+        "layout_columns": 2,
+        "layout": {
+          "pady": 4,
+          "sticky": "nsew"
+        },
+        "fields": {
+          "channel": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Channel",
+              "Fr": "Channel",
+              "De": "Channel",
+              "Es": "Channel"
+            },
+            "value_default": "---",
+            "device_state": "channel",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "device": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Device",
+              "Fr": "Device",
+              "De": "Device",
+              "Es": "Device"
+            },
+            "value_default": "---",
+            "device_state": "device",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "id": {
+            "type": "_TextInput",
+            "label": {
+              "En": "ID",
+              "Fr": "ID",
+              "De": "ID",
+              "Es": "ID"
+            },
+            "value_default": "---",
+            "device_state": "id",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "sample_rate": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Sample rate",
+              "Fr": "Sample rate",
+              "De": "Sample rate",
+              "Es": "Sample rate"
+            },
+            "value_default": "---",
+            "device_state": "sample_rate",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "bit_depth": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Bit depth",
+              "Fr": "Bit depth",
+              "De": "Bit depth",
+              "Es": "Bit depth"
+            },
+            "value_default": "---",
+            "device_state": "bit_depth",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "latency_ms": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Latency (ms)",
+              "Fr": "Latency (ms)",
+              "De": "Latency (ms)",
+              "Es": "Latency (ms)"
+            },
+            "value_default": "---",
+            "device_state": "latency_ms",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "frames_per_packet": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Frames/packet",
+              "Fr": "Frames/packet",
+              "De": "Frames/packet",
+              "Es": "Frames/packet"
+            },
+            "value_default": "---",
+            "device_state": "frames_per_packet",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "flow_channels": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Flow channels",
+              "Fr": "Flow channels",
+              "De": "Flow channels",
+              "Es": "Flow channels"
+            },
+            "value_default": "---",
+            "device_state": "flow_channels",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "redundancy": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Redundancy",
+              "Fr": "Redundancy",
+              "De": "Redundancy",
+              "Es": "Redundancy"
+            },
+            "value_default": "---",
+            "device_state": "redundancy",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "last_seen": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Last seen",
+              "Fr": "Last seen",
+              "De": "Last seen",
+              "Es": "Last seen"
+            },
+            "value_default": "---",
+            "device_state": "last_seen",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          }
+        }
+      }
+    }
+  }
+}

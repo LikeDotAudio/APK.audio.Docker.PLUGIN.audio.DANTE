@@ -1,0 +1,230 @@
+{
+  "dante_Console": {
+    "type": "OcaBin",
+    "id": "50.100.21.1",
+    "geometry": {
+      "anchor": "NSEW"
+    },
+    "behavior": {
+      "overflow_ns": "auto",
+      "overflow_ew": "auto",
+      "fluid_ew": true
+    },
+    "description": {
+      "En": "Dante device — ${model}",
+      "Fr": "Dante device — ${model}",
+      "De": "Dante device — ${model}",
+      "Es": "Dante device — ${model}"
+    },
+    "blocks": {
+      "Identity": {
+        "type": "OcaBlock",
+        "description": {
+          "En": "Dante device",
+          "Fr": "Identité",
+          "De": "Identität",
+          "Es": "Identidad",
+          "show_label": true
+        },
+        "layout_columns": 2,
+        "layout": {
+          "pady": 4,
+          "sticky": "nsew"
+        },
+        "fields": {
+          "device": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Device",
+              "Fr": "Device",
+              "De": "Device",
+              "Es": "Device"
+            },
+            "value_default": "---",
+            "device_state": "device",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "manufacturer": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Manufacturer",
+              "Fr": "Manufacturer",
+              "De": "Manufacturer",
+              "Es": "Manufacturer"
+            },
+            "value_default": "---",
+            "device_state": "manufacturer",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "vendor": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Vendor",
+              "Fr": "Vendor",
+              "De": "Vendor",
+              "Es": "Vendor"
+            },
+            "value_default": "---",
+            "device_state": "vendor",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "model": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Model",
+              "Fr": "Model",
+              "De": "Model",
+              "Es": "Model"
+            },
+            "value_default": "---",
+            "device_state": "model",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "mac": {
+            "type": "_TextInput",
+            "label": {
+              "En": "MAC",
+              "Fr": "MAC",
+              "De": "MAC",
+              "Es": "MAC"
+            },
+            "value_default": "---",
+            "device_state": "mac",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "discovery": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Discovery",
+              "Fr": "Discovery",
+              "De": "Discovery",
+              "Es": "Discovery"
+            },
+            "value_default": "---",
+            "device_state": "discovery",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "services": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Services",
+              "Fr": "Services",
+              "De": "Services",
+              "Es": "Services"
+            },
+            "value_default": "---",
+            "device_state": "services",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "addresses": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Address",
+              "Fr": "Address",
+              "De": "Address",
+              "Es": "Address"
+            },
+            "value_default": "---",
+            "device_state": "addresses",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "port": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Port",
+              "Fr": "Port",
+              "De": "Port",
+              "Es": "Port"
+            },
+            "value_default": "---",
+            "device_state": "port",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "hostname": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Hostname",
+              "Fr": "Hostname",
+              "De": "Hostname",
+              "Es": "Hostname"
+            },
+            "value_default": "---",
+            "device_state": "hostname",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "status": {
+            "type": "_SmartLight",
+            "label": {
+              "En": "Status",
+              "Fr": "Status",
+              "De": "Status",
+              "Es": "Status"
+            },
+            "value_default": "unknown",
+            "device_state": "status",
+            "notes": "A state, not a string: contracts/tokens/state.json decides the colour a _SmartLight draws. Every other field on this panel is a read-only _TextInput because a string is all it is.",
+            "layout": {
+              "width": "100%"
+            }
+          },
+          "last_seen": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Last seen",
+              "Fr": "Last seen",
+              "De": "Last seen",
+              "Es": "Last seen"
+            },
+            "value_default": "---",
+            "device_state": "last_seen",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          }
+        }
+      }
+    }
+  }
+}

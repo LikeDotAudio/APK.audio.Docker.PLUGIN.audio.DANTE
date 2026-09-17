@@ -46,7 +46,7 @@ pub mod sap;
 
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use std::time::Duration;
-use apkaudio_contracts::device_publish::{Register, Sighting};
+use apkaudio_contracts::device_publish::Sighting;
 use apkaudio_contracts::device_record::DeviceRecordStatus;
 use apkaudio_contracts::presence;
 use apkaudio_contracts::topics::sanitize_segment;
@@ -189,14 +189,45 @@ pub fn run_browse_agent(mqtt_host: &str, mqtt_port: u16) {
     let mut arrived = presence::Presence::new();
     let mut identity_seen: std::collections::HashMap<String, (String, String)> =
         std::collections::HashMap::new();
-    // The devices as one document each, for the registry. DEVICES ONLY — the
+    // The devices as one presence document each (PLAN-3318.01), through
+    // `apk_plugin_runner::presence`. DEVICES ONLY — the
     // per-channel topics below stay where they are. A channel is a flow, not a
     // device, which `split_instance` already spends a paragraph on: sixteen
     // NMOS Devices for one sixteen-channel interface is exactly the row
     // explosion that function exists to have stopped.
-    let mut discovered = Register::new();
+    //
+    // DEPARTURES. mdns-sd resolves a device again only when its record changes,
+    // so presence here is departures-only (`config.ini`): a device goes offline
+    // when the LAST of its advertisements — `arc`, `cmc`, `dbc`, every channel —
+    // is removed, by goodbye or by a lapsed TTL. `advertised` is which mDNS
+    // instances each device still has; `reported` is the id presence was told
+    // for it (the id moves from the name to the MAC once the ARP cache answers,
+    // and the name id is retired then); `macs` keeps that MAC once known.
+    let mut advertised: std::collections::HashMap<String, std::collections::BTreeSet<String>> =
+        std::collections::HashMap::new();
+    let mut reported: std::collections::HashMap<String, std::collections::BTreeSet<String>> =
+        std::collections::HashMap::new();
+    let mut macs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
 
     while let Ok((stype, event)) = rx.recv() {
+        if let ServiceEvent::ServiceRemoved(_, fullname) = &event {
+            let instance = fullname
+                .split_once("._")
+                .map(|(s, _)| s.to_string())
+                .unwrap_or_else(|| fullname.clone());
+            let (device, _) = split_instance(&instance);
+            if let Some(left) = advertised.get_mut(&device) {
+                left.remove(fullname);
+                if left.is_empty() {
+                    advertised.remove(&device);
+                    println!("   👋 [DANTE] {device} stopped advertising");
+                    for id in reported.remove(&device).unwrap_or_default() {
+                        apk_plugin_runner::presence::gone(&id);
+                    }
+                }
+            }
+            continue;
+        }
         if let ServiceEvent::ServiceResolved(info) = event {
             let addresses: Vec<String> =
                 info.get_addresses().iter().map(|a| a.to_string()).collect();
@@ -207,6 +238,7 @@ pub fn run_browse_agent(mqtt_host: &str, mqtt_port: u16) {
                 .map(|(s, _)| s.to_string())
                 .unwrap_or_else(|| fullname.clone());
             let (device, channel) = split_instance(&instance);
+            advertised.entry(device.clone()).or_default().insert(fullname.clone());
             if let Some(ch) = channel.clone() {
                 channels_seen.entry(device.clone()).or_default().insert(ch);
             }
@@ -313,7 +345,7 @@ pub fn run_browse_agent(mqtt_host: &str, mqtt_port: u16) {
                 presence::ONLINE_NOW.to_string(),
                 arrived.since(&prefix, now_secs()).to_string(),
             ];
-            // The same device as a DeviceRecord.
+            // The same device as presence.
             //
             // IDENTITY IS THE DANTE DEVICE NAME, which is the join key this
             // whole loop is built on — `arc`, `cmc`, `dbc` and every channel
@@ -328,23 +360,28 @@ pub fn run_browse_agent(mqtt_host: &str, mqtt_port: u16) {
                         "{channel_count} channel(s) @ {host}; services: {advertised_services}"
                     ))
                     .status(DeviceRecordStatus::Identified);
-                if let Some(mac) = vendors.mac_of_any(addresses.iter().map(String::as_str)) {
-                    sighting = sighting.serial(&mac.to_string());
+                // The FIRST MAC this device answered with is kept: each resolve
+                // carries only that advertisement's addresses, so a lookup can
+                // miss on one and hit on the next, and the id must not follow.
+                let mac = macs.get(&device).cloned().or_else(|| {
+                    vendors.mac_of_any(addresses.iter().map(String::as_str)).map(|m| m.to_string())
+                });
+                if let Some(mac) = mac {
+                    macs.insert(device.clone(), mac.clone());
+                    sighting = sighting.serial(&mac);
                 }
                 sighting
             };
-            match discovered.observe(&sighting, now_secs() as i64 * 1_000) {
-                Ok(Some(publication)) => {
-                    let _ = mqtt_client.publish(
-                        publication.topic,
-                        rumqttc::QoS::AtLeastOnce,
-                        true,
-                        publication.payload.into_bytes(),
-                    );
-                }
-                Ok(None) => {}
-                Err(e) => eprintln!("   ⚠️  [DANTE] {device} not published as a DeviceRecord: {e}"),
+            apk_plugin_runner::presence::seen(&sighting, Some(&prefix));
+            // One device, one document: the name id it was said under before
+            // the MAC was known is retired, not left online for ever.
+            let id = sighting.device_id();
+            let ids = reported.entry(device.clone()).or_default();
+            for old in ids.iter().filter(|old| **old != id) {
+                apk_plugin_runner::presence::retire(old, &sighting);
             }
+            ids.clear();
+            ids.insert(id);
 
             let mut wrote = 0usize;
             for (key, value) in DEVICE_KEYS.iter().zip(values) {

@@ -4,7 +4,7 @@ Dante discovery — mDNS (Audinate service tags) and SAP, one container.
 
 | | |
 |---|---|
-| **Recipe** | `Docker/docker-compose.yml` — no Dockerfile: it runs a binary from the shared plugin image built by `APK:plugins:Build` |
+| **Recipe** | `Docker/docker-compose.yml` — no Dockerfile: it runs a binary from the shared plugin image built by `APK:discovery` |
 | **Source** | `SRC/` (this repository — https://github.com/LikeDotAudio/APK.audio.Docker.PLUGIN.audio.DANTE.git) — bin `apk-dante`; built by the shared plugin image |
 | **Profile** | `discovery` |
 | **Talks to** | the broker only |

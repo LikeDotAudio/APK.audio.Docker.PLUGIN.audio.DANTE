@@ -224,6 +224,202 @@
             }
           }
         }
+      },
+      "Routing": {
+        "type": "OcaBlock",
+        "description": {
+          "En": "Settings & routing",
+          "Fr": "Réglages et routage",
+          "De": "Einstellungen & Routing",
+          "Es": "Ajustes y enrutamiento",
+          "show_label": true
+        },
+        "layout_columns": 2,
+        "layout": {
+          "pady": 4,
+          "sticky": "nsew"
+        },
+        "fields": {
+          "sample_rate": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Sample rate",
+              "Fr": "Sample rate",
+              "De": "Sample rate",
+              "Es": "Sample rate"
+            },
+            "value_default": "---",
+            "device_state": "sample_rate",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "encoding": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Bit depth",
+              "Fr": "Bit depth",
+              "De": "Bit depth",
+              "Es": "Bit depth"
+            },
+            "value_default": "---",
+            "device_state": "encoding",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "latency_ms": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Latency (ms)",
+              "Fr": "Latency (ms)",
+              "De": "Latency (ms)",
+              "Es": "Latency (ms)"
+            },
+            "value_default": "---",
+            "device_state": "latency_ms",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "clock_role": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Clock role",
+              "Fr": "Clock role",
+              "De": "Clock role",
+              "Es": "Clock role"
+            },
+            "value_default": "---",
+            "device_state": "clock_role",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "channels": {
+            "type": "_TextInput",
+            "label": {
+              "En": "TX channels",
+              "Fr": "TX channels",
+              "De": "TX channels",
+              "Es": "TX channels"
+            },
+            "value_default": "---",
+            "device_state": "channels",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "rx_channels": {
+            "type": "_TextInput",
+            "label": {
+              "En": "RX channels",
+              "Fr": "RX channels",
+              "De": "RX channels",
+              "Es": "RX channels"
+            },
+            "value_default": "---",
+            "device_state": "rx_channels",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "subscriptions": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Subscriptions (connected/subscribed)",
+              "Fr": "Subscriptions (connected/subscribed)",
+              "De": "Subscriptions (connected/subscribed)",
+              "Es": "Subscriptions (connected/subscribed)"
+            },
+            "value_default": "---",
+            "device_state": "subscriptions",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "routing": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Receive routing (rx ← tx@device)",
+              "Fr": "Receive routing (rx ← tx@device)",
+              "De": "Receive routing (rx ← tx@device)",
+              "Es": "Receive routing (rx ← tx@device)"
+            },
+            "value_default": "---",
+            "device_state": "routing",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 12
+            },
+            "notes": "Read-only on purpose. Routing is changed by publishing a JSON command to APK.audio/System/Protocols/dante/Command (see the plugin README), and only when config.ini sets control_enabled = true; the whole matrix is retained as JSON at APK.audio/System/Protocols/dante/Routing."
+          }
+        }
+      },
+      "Flows": {
+        "type": "OcaBlock",
+        "description": {
+          "En": "Flows",
+          "Fr": "Flux",
+          "De": "Flows",
+          "Es": "Flujos",
+          "show_label": true
+        },
+        "layout_columns": 1,
+        "layout": {
+          "pady": 4,
+          "sticky": "nsew"
+        },
+        "fields": {
+          "flows": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Flows (tx + rx)",
+              "Fr": "Flows (tx + rx)",
+              "De": "Flows (tx + rx)",
+              "Es": "Flows (tx + rx)"
+            },
+            "value_default": "---",
+            "device_state": "flows",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "flow_summary": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Flows and their channels (tx-N→receiver / rx-N←transmitter: slot names)",
+              "Fr": "Flows and their channels (tx-N→receiver / rx-N←transmitter: slot names)",
+              "De": "Flows and their channels (tx-N→receiver / rx-N←transmitter: slot names)",
+              "Es": "Flows and their channels (tx-N→receiver / rx-N←transmitter: slot names)"
+            },
+            "value_default": "---",
+            "device_state": "flow_summary",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 12
+            },
+            "notes": "One line per device. Every flow is also retained leaf by leaf at APK.audio/System/Protocols/dante/Device/{name}/Flow/{tx|rx}-{id}/… (with Slot/{n}/{channel,name,source}), and the whole network as JSON at APK.audio/System/Protocols/dante/Flows."
+          }
+        }
       }
     }
   }

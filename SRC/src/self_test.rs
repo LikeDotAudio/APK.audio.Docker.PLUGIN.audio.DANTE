@@ -1,6 +1,7 @@
 // Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
-//! dante's self test — the SAP reader still refuses a packet that is not one.
+//! dante's self test — the SAP reader and the ARC codec still refuse what is
+//! not theirs, a captured ARC reply still parses, and read-only still vetoes.
 //!
 //! Owns: the checks THIS crate can make about itself, and nothing about how
 //! they are asked for. The contract in `apkaudio_contracts::self_test` owns the
@@ -73,7 +74,76 @@ pub fn self_test(depth: Depth) -> Report {
         },
     ));
 
+    // ── The controller's codec and its safety ─────────────────────────────
+    // Every one of these is bytes-in/values-out: no socket, so Depth::Own.
+
+    report.record(Check::from_result(
+        "arc_reads_a_captured_device_name_reply",
+        Depth::Own,
+        "a device-name reply captured from a real AVIO parses to its name",
+        captured_device_name(),
+    ));
+    report.record(Check::from_result(
+        "arc_refuses_a_truncated_reply",
+        Depth::Own,
+        "an ARC header cut short is an error, not an index past the end",
+        match crate::protocol::arc::envelope(&CAPTURED_DEVICE_NAME_REPLY[..5]) {
+            Err(_) => Ok(()),
+            Ok(_) => Err("a 5-byte datagram was accepted as an ARC envelope".to_string()),
+        },
+    ));
+    report.record(Check::from_result(
+        "read_only_refuses_every_write",
+        Depth::Own,
+        "with control_enabled = false the veto hook stops writes and lets refresh through",
+        read_only_veto(),
+    ));
+    report.record(Check::from_result(
+        "command_doors_build",
+        Depth::Own,
+        "both command topics (contract and house outgoing/command) are legal",
+        match crate::bus::house_command_topic() {
+            Some(t) if crate::bus::is_command_topic(&t) && crate::bus::is_command_topic(&crate::bus::command_topic()) => Ok(()),
+            _ => Err("the house outgoing/command topic did not build".to_string()),
+        },
+    ));
+
     report
+}
+
+/// A real ARC reply to "device name" (opcode 0x1002) from an Audinate AVIO
+/// AES3 adapter — captured bytes, from the public-domain
+/// network-audio-controller test suite (`responses/tests/device.rs`).
+const CAPTURED_DEVICE_NAME_REPLY: [u8; 22] = [
+    0x27, 0xFF, 0x00, 0x16, 0x9E, 0x7F, 0x10, 0x02, 0x00, 0x01, //
+    b'a', b'v', b'i', b'o', b'-', b'a', b'e', b's', b'3', b'-', b'1', 0x00,
+];
+
+fn captured_device_name() -> Result<(), String> {
+    match crate::protocol::arc::parse_device_name(&CAPTURED_DEVICE_NAME_REPLY) {
+        Ok(name) if name == "avio-aes3-1" => Ok(()),
+        Ok(other) => Err(format!("parsed as {other:?}, captured name is \"avio-aes3-1\"")),
+        Err(e) => Err(format!("refused a captured reply: {e}")),
+    }
+}
+
+fn read_only_veto() -> Result<(), String> {
+    use crate::hooks::Hook;
+    use crate::model::Command;
+    let ro = crate::bus::ReadOnly;
+    let write = Command::Subscribe {
+        rx_device: "Desk".into(),
+        rx_channel: 1,
+        tx_device: "Stagebox".into(),
+        tx_channel: "Ch1".into(),
+    };
+    if ro.before_command(&write, None).is_ok() {
+        return Err("a subscribe passed the read-only veto".into());
+    }
+    if ro.before_command(&Command::Refresh { device: "Desk".into() }, None).is_err() {
+        return Err("a refresh (read) was vetoed".into());
+    }
+    Ok(())
 }
 
 /// The four self-test topics, built. An error here is a module name that

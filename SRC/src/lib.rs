@@ -1,32 +1,37 @@
 // Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
-//! `apkaudio-dante` — Dante discovery, in both of its personalities.
+//! `apkaudio-dante` — a Dante controller: discovery, interrogation, routing,
+//! settings, clock and metering, with hooks and handles.
 //!
-//! Dante announces itself two entirely different ways depending on what it is
-//! talking to, and this agent watches both — labelling each result with **how**
-//! it was found, because that difference is operationally meaningful.
+//! ```text
+//!   mDNS ──► browser ──► Advertisement ──┬─► BusHook::observe (channel TXT leaves)
+//!                                        └─► ControllerHandle::feed
+//!   224.0.0.233:8708 heartbeat ──────────────► feed_heartbeat
+//!   224.0.0.231:8702 conmon notifications ───► feed_notification
+//!                     ControllerHandle ──(UdpTransport: ARC 4440, CMC 8800…)──► devices
+//!                          │ hooks::Event
+//!                          ├─► ReadOnly  (veto, when control_enabled = false)
+//!                          └─► BusHook ──► publisher thread ──► MQTT
+//!   MQTT …/dante/Command, …/dante/outgoing/command ──► execute ──► …/Command/result
+//! ```
 //!
-//! # 1. Native Dante — mDNS
+//! Each box is its own module and its own owner: `browser` (mDNS), `protocol`
+//! (sans-IO codec), `transport` (the only sockets), `controller` (state and the
+//! handles), `hooks` (the seam), `bus` (MQTT). This file only wires them —
+//! [`run_controller_agent`] is the container's entry point.
 //!
-//! Dante uses mDNS with Audinate's proprietary service tags:
+//! # Native Dante — mDNS, then ARC
 //!
-//! | Service | Meaning |
-//! |---|---|
-//! | `_netaudio-arc._udp` | Audinate Routing Control — the device's control endpoint |
-//! | `_netaudio-cmc._udp` | Conmon control |
-//! | `_netaudio-dbc._udp` | Device browsing/config |
-//! | `_netaudio-chan._udp` | Per-channel advertisements |
+//! Dante announces itself over mDNS with Audinate's proprietary service tags
+//! (`_netaudio-arc/-cmc/-dbc/-chan._udp`). That is enough to FIND a device;
+//! everything else — names, channel lists, subscriptions, settings — is asked
+//! for over ARC (UDP 4440), and changed the same way. An earlier version of
+//! this crate stopped at mDNS and said so; the controller is what replaced it.
 //!
-//! This is how Dante Controller populates its routing matrix. It is enough to
-//! *find and describe* a device — but connection management is proprietary, so
-//! unlike RAVENNA there is no SDP to read and no standard way to subscribe.
-//! This agent therefore reports what a Dante device **is**, not what it streams.
+//! # AES67 mode — SAP, and why it is NOT handled here
 //!
-//! # 2. AES67 mode — SAP, and why it is NOT handled here
-//!
-//! Tick "Enable AES67" in Dante Controller and the device stops describing those
-//! streams over mDNS entirely, and starts pushing SDP payloads to the SAP
-//! multicast group `239.255.255.255:9875`.
+//! Tick "Enable AES67" in Dante Controller and the device additionally pushes
+//! SDP payloads to the SAP multicast group `239.255.255.255:9875`.
 //!
 //! That half lives in **`apkaudio-sap`**, not here, for two reasons:
 //!
@@ -39,402 +44,385 @@
 //!    listener and collided with `apkaudio-sap` — the Dante stream tab stayed
 //!    empty while SAP quietly worked. Duplicated listeners fail this way.
 //!
-//! So: Dante devices appear in the `dante` tab (found over mDNS); AES67 streams
-//! — Dante's or anyone else's — appear in the `sap` tab.
+//! The heartbeat and conmon groups are different: [`transport::MulticastListener`]
+//! binds them with SO_REUSEADDR/REUSEPORT, and on multicast every such socket
+//! gets its own copy, so the discovery engine's sniffers and this agent coexist.
 
 pub mod sap;
 
-use mdns_sd::{ServiceDaemon, ServiceEvent};
+// ── The controller (see README: "Controller") ─────────────────────────────
+pub mod browser;
+pub mod bus;
+pub mod controller;
+pub mod flowview;
+pub mod hooks;
+pub mod model;
+pub mod protocol;
+pub mod sim;
+pub mod transport;
+
+use std::sync::Arc;
+use std::sync::mpsc;
 use std::time::Duration;
-use apkaudio_contracts::device_publish::Sighting;
-use apkaudio_contracts::device_record::DeviceRecordStatus;
-use apkaudio_contracts::presence;
-use apkaudio_contracts::topics::sanitize_segment;
 
-/// Audinate's proprietary mDNS service tags.
-const DANTE_SERVICES: [&str; 4] = [
-    "_netaudio-arc._udp.local.",
-    "_netaudio-cmc._udp.local.",
-    "_netaudio-dbc._udp.local.",
-    "_netaudio-chan._udp.local.",
-];
+/// This crate's `config.ini`, baked in — the image holds binaries, not source
+/// trees. `APK_PLUGIN_CONFIG` overrides it with a file, exactly as the runner
+/// does for the copy it publishes, so the two never disagree.
+const CONFIG_INI: &str = include_str!("../config.ini");
 
-/// SAP multicast group and port (RFC 2974 / AES67).
-
-/// Retained keys per Dante device (mDNS path).
-/// `mac` and `vendor` are recovered, not advertised: Dante announces over mDNS,
-/// which carries no hardware address, but a SLAAC IPv6 address holds the MAC in
-/// its low 64 bits. `vendor` sits beside the device's OWN `manufacturer` claim
-/// on purpose — `mf=PreSonus` is what the box says, the OUI is what IEEE
-/// registered, and an OEM module in someone else's chassis makes them differ.
-const DEVICE_KEYS: [&str; 14] = [
-    "device", "manufacturer", "model", "discovery", "services",
-    "channels", "addresses", "mac", "vendor", "port", "hostname", "status",
-    // `-1` while the device is advertising — see
-    // `apkaudio_contracts::presence`.
-    "last_online", "online_since",
-];
-
-/// Split a Dante mDNS instance name into (device, channel).
-///
-/// `_netaudio-chan` advertises ONE SERVICE PER CHANNEL, named
-/// `Ch10@Metro16-DANTE2AVB`. Taking those at face value produced sixteen rows
-/// for a single sixteen-channel interface — technically accurate, operationally
-/// useless. The device is the part after `@`; the channel is counted instead.
-fn split_instance(instance: &str) -> (String, Option<String>) {
-    match instance.split_once('@') {
-        Some((channel, device)) => (device.to_string(), Some(channel.to_string())),
-        None => (instance.to_string(), None),
-    }
-}
-
-/// Retained keys per Dante channel.
-///
-/// The per-channel TXT is genuinely useful — it is where the flow's real audio
-/// parameters live, and they can differ from the device defaults. Summarising
-/// channels to a count (as an earlier version did) threw that away.
-const CHANNEL_KEYS: [&str; 11] = [
-    "channel", "device", "id", "sample_rate", "bit_depth",
-    "latency_ms", "frames_per_packet", "flow_channels", "redundancy",
-    // A channel's presence is its device's — same sentinel, same reasoning.
-    "last_online", "online_since",
-];
-
-/// Nanoseconds -> milliseconds, kept human. Dante reports `latency_ns=1000000`;
-/// "1 ms" is what an engineer thinks in.
-fn latency_ms(ns: &str) -> String {
-    match ns.trim().parse::<f64>() {
-        Ok(v) if v > 0.0 => {
-            let ms = v / 1_000_000.0;
-            if (ms - ms.round()).abs() < 0.001 { format!("{}", ms.round() as i64) }
-            else { format!("{ms:.3}") }
-        }
-        _ => "-".to_string(),
-    }
-}
-
-
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
 
-/// Blocking mDNS browse loop — run on a dedicated thread.
+/// The `[dante]` keys this agent reads. Every key in `config.ini` that is not
+/// the runner's (`presence_*`) is read HERE and nowhere else — the workspace
+/// rule is "declare a key only where a named function loads it", and this is
+/// the named function.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+    /// `control_enabled` — false makes the controller a watcher: the
+    /// [`bus::ReadOnly`] veto refuses every write, and metering (which asks a
+    /// device to start sending) is forced off.
+    pub control_enabled: bool,
+    /// `metering` — ask devices for level meters (a control request).
+    pub metering: bool,
+    /// `meter_interval_ms` — at most one `meters` publish per device per this.
+    pub meter_interval: Duration,
+    /// `heartbeat` — join 224.0.0.233:8708 (passive).
+    pub heartbeat: bool,
+    /// `notifications` — join 224.0.0.231:8702 (passive).
+    pub notifications: bool,
+    /// `refresh_interval_s` — re-interrogate every device this often; `None`
+    /// keeps the controller's default.
+    pub refresh_interval: Option<Duration>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            control_enabled: false,
+            metering: false,
+            meter_interval: Duration::from_millis(1000),
+            heartbeat: true,
+            notifications: true,
+            refresh_interval: None,
+        }
+    }
+}
+
+fn truthy(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Some(true),
+        "false" | "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+impl Settings {
+    /// Parse the `[dante]` section. A key that is absent or unreadable keeps
+    /// its default — and the default for `control_enabled` is the safe one, so
+    /// a typo can only ever make this agent do LESS.
+    pub fn from_ini(text: &str) -> Self {
+        let config = apk_plugin_runner::ini_to_json(text);
+        let section = config
+            .as_object()
+            .and_then(|s| s.iter().find(|(name, _)| name.eq_ignore_ascii_case(bus::MODULE)))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        let get = |k: &str| section.get(k).and_then(|v| v.as_str()).map(str::to_string);
+        let flag = |k: &str, d: bool| get(k).and_then(|v| truthy(&v)).unwrap_or(d);
+        let d = Settings::default();
+        Settings {
+            control_enabled: flag("control_enabled", d.control_enabled),
+            metering: flag("metering", d.metering),
+            meter_interval: get("meter_interval_ms")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(Duration::from_millis)
+                .unwrap_or(d.meter_interval),
+            heartbeat: flag("heartbeat", d.heartbeat),
+            notifications: flag("notifications", d.notifications),
+            refresh_interval: get("refresh_interval_s")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|s| *s > 0)
+                .map(Duration::from_secs),
+        }
+    }
+
+    /// The compiled-in config, or the file `APK_PLUGIN_CONFIG` names.
+    pub fn load() -> Self {
+        let text = std::env::var("APK_PLUGIN_CONFIG")
+            .ok()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .unwrap_or_else(|| CONFIG_INI.to_string());
+        Self::from_ini(&text)
+    }
+
+    /// Metering asks a device to start sending, so it is a write: off when
+    /// read-only whatever `metering` says.
+    pub fn metering_effective(&self) -> bool {
+        self.metering && self.control_enabled
+    }
+}
+
+/// The hook chain, in veto order: `ReadOnly` first when the controller only
+/// watches, then the bus. Split out so a test can prove the order.
+pub fn build_hooks(settings: &Settings, bus: Arc<bus::BusHook>) -> hooks::Hooks {
+    let hooks = hooks::Hooks::new();
+    if !settings.control_enabled {
+        hooks.add(Arc::new(bus::ReadOnly));
+    }
+    hooks.add(bus);
+    hooks
+}
+
+/// Decode one command payload, run it, and say what happened.
 ///
-/// Spawns the SAP listener alongside it, so one call starts both personalities.
-pub fn run_browse_agent(mqtt_host: &str, mqtt_port: u16) {
-    let mut opts = rumqttc::MqttOptions::new("apkaudio-dante", mqtt_host, mqtt_port);
+/// Blocking — it runs on the intake's own worker thread, never on the MQTT
+/// drain (which must keep pumping for the command's replies to be published).
+pub fn handle_command(controller: &controller::ControllerHandle, payload: &[u8]) -> bus::Publication {
+    let body = match bus::parse_command(payload) {
+        Ok((command, id)) => {
+            println!("   🎛️  [DANTE] command {} → {}", serde_json::to_string(&command).unwrap_or_default(), command.target());
+            let outcome = controller.execute(command);
+            if !outcome.ok {
+                println!("   ⛔ [DANTE] refused/failed: {}", outcome.detail);
+            }
+            bus::result_json(&outcome, id.as_ref())
+        }
+        Err(why) => {
+            let id = serde_json::from_slice::<serde_json::Value>(payload).ok().and_then(|v| v.get("id").cloned());
+            bus::rejection_json(&why, id.as_ref())
+        }
+    };
+    bus::Publication::ephemeral(bus::command_result_topic(), body.to_string())
+}
+
+/// The container's agent: browse, control, publish. Blocking; returns only on
+/// a failure the runner should restart us for.
+pub fn run_controller_agent(mqtt_host: &str, mqtt_port: u16) {
+    let settings = Settings::load();
+    println!(
+        "🚀 [DANTE] controller — control {}, metering {}, heartbeat {}, notifications {}",
+        if settings.control_enabled { "ENABLED" } else { "read-only" },
+        settings.metering_effective(),
+        settings.heartbeat,
+        settings.notifications
+    );
+
+    // ── Broker ────────────────────────────────────────────────────────────
+    // A process id in the client id, the runner's rule: two sessions under one
+    // id kick each other off, silently, for ever.
+    let mut opts =
+        rumqttc::MqttOptions::new(format!("apkaudio-dante-{}", std::process::id()), mqtt_host, mqtt_port);
     opts.set_keep_alive(Duration::from_secs(30));
     if let Some((username, password)) = apkaudio_contracts::broker_auth::credentials() {
         opts.set_credentials(username, password);
     }
-    let (mqtt_client, mut connection) = rumqttc::Client::new(opts, 32);
-    let vendors = apkaudio_maclookup::MacVendors::start();
-    std::thread::spawn(move || {
-        apkaudio_contracts::broker_backoff::drain(
-            "dante",
-            connection.iter(),
-            |e| matches!(e, rumqttc::ConnectionError::ConnectionRefused(_)),
-            |_| {},
-        );
-    });
+    let (mqtt_client, mut connection) = rumqttc::Client::new(opts, 256);
+    let out = bus::spawn_publisher(mqtt_client.clone());
 
-    let mdns = match ServiceDaemon::new() {
-        Ok(d) => d,
+    // Command intake: the drain thread only forwards payloads; a worker runs
+    // them, because `execute` blocks on the device and the drain must not.
+    let (cmd_tx, cmd_rx) = mpsc::channel::<Vec<u8>>();
+    {
+        let client = mqtt_client.clone();
+        let doors: Vec<String> = std::iter::once(bus::command_topic()).chain(bus::house_command_topic()).collect();
+        std::thread::Builder::new()
+            .name("dante:mqtt".into())
+            .spawn(move || {
+                apkaudio_contracts::broker_backoff::drain(
+                    "dante",
+                    connection.iter(),
+                    |e| matches!(e, rumqttc::ConnectionError::ConnectionRefused(_)),
+                    |event| match event {
+                        rumqttc::Event::Incoming(rumqttc::Packet::ConnAck(_)) => {
+                            for door in &doors {
+                                let _ = client.try_subscribe(door.clone(), rumqttc::QoS::AtLeastOnce);
+                            }
+                        }
+                        rumqttc::Event::Incoming(rumqttc::Packet::Publish(p)) => {
+                            // A RETAINED command is refused: it would re-fire on
+                            // every reconnect — the baremetal_io one-shot rule.
+                            if bus::is_command_topic(&p.topic) && !p.retain {
+                                let _ = cmd_tx.send(p.payload.to_vec());
+                            }
+                        }
+                        _ => {}
+                    },
+                );
+            })
+            .ok();
+    }
+
+    // ── Hooks and the controller ──────────────────────────────────────────
+    let vendors = Arc::new(apkaudio_maclookup::MacVendors::start());
+    let resolve: bus::MacResolver = {
+        let vendors = vendors.clone();
+        Box::new(move |addrs: &[String]| {
+            let it = || addrs.iter().map(String::as_str);
+            (vendors.mac_of_any(it()).map(|m| m.to_string()), vendors.vendor_of_any(it()))
+        })
+    };
+    let bus_hook = Arc::new(bus::BusHook::new(
+        out.clone(),
+        bus::BusConfig { meter_interval: settings.meter_interval, presence: true },
+        resolve,
+    ));
+    let hooks = build_hooks(&settings, bus_hook.clone());
+
+    // The controller retries timeouts itself (`ControllerConfig.retries`), so
+    // the transport must not also retry — the two would multiply.
+    let transport: Arc<dyn transport::Transport> = match transport::UdpTransport::new() {
+        Ok(t) => Arc::new(t.with_retries(0)),
         Err(e) => {
-            eprintln!("❌ [DANTE] could not start mDNS daemon: {e}");
+            eprintln!("❌ [DANTE] could not open the control socket: {e}");
+            return;
+        }
+    };
+    let mut config = controller::ControllerConfig {
+        heartbeat: settings.heartbeat,
+        notifications: settings.notifications,
+        metering: settings.metering_effective(),
+        ..controller::ControllerConfig::default()
+    };
+    if let Some(every) = settings.refresh_interval {
+        config.refresh_interval = every;
+    }
+    let ctl = controller::ControllerHandle::start(config, transport, hooks);
+
+    // ── Commands ──────────────────────────────────────────────────────────
+    {
+        let ctl = ctl.clone();
+        let out = out.clone();
+        std::thread::Builder::new()
+            .name("dante:commands".into())
+            .spawn(move || {
+                for payload in cmd_rx {
+                    let _ = out.send(handle_command(&ctl, &payload));
+                }
+            })
+            .ok();
+    }
+
+    // ── Passive multicast ─────────────────────────────────────────────────
+    // Handles are held for the life of the agent: dropping one leaves the group.
+    let mut listeners = Vec::new();
+    if settings.heartbeat {
+        let ctl = ctl.clone();
+        match transport::MulticastListener::spawn(
+            protocol::MULTICAST_GROUP_HEARTBEAT,
+            protocol::DEVICE_HEARTBEAT_PORT,
+            None,
+            move |from, bytes| ctl.feed_heartbeat(from, bytes),
+        ) {
+            Ok(h) => listeners.push(h),
+            Err(e) => eprintln!("   ⚠️  [DANTE] heartbeat 224.0.0.233:8708 not joined: {e}"),
+        }
+    }
+    if settings.notifications {
+        let ctl = ctl.clone();
+        match transport::MulticastListener::spawn(
+            protocol::MULTICAST_GROUP_CONTROL_MONITORING,
+            protocol::DEVICE_INFO_PORT,
+            None,
+            move |from, bytes| ctl.feed_notification(from, bytes),
+        ) {
+            Ok(h) => listeners.push(h),
+            Err(e) => eprintln!("   ⚠️  [DANTE] conmon 224.0.0.231:8702 not joined: {e}"),
+        }
+    }
+
+    // Metering replies come back UNICAST to the controller's metering port —
+    // only when this agent asked for them, i.e. only when writes are allowed.
+    if settings.metering_effective() {
+        spawn_metering_listener(ctl.clone());
+    }
+
+    // ── mDNS ──────────────────────────────────────────────────────────────
+    let (ad_tx, ad_rx) = mpsc::channel::<model::Advertisement>();
+    let browser = match browser::Browser::start(ad_tx) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("❌ [DANTE] could not start mDNS browsing: {e}");
+            ctl.shutdown();
             return;
         }
     };
 
-    let (tx, rx) = std::sync::mpsc::channel::<(String, ServiceEvent)>();
-    for stype in DANTE_SERVICES {
-        match mdns.browse(stype) {
-            Ok(receiver) => {
-                let tx = tx.clone();
-                std::thread::spawn(move || {
-                    while let Ok(ev) = receiver.recv() {
-                        if tx.send((stype.to_string(), ev)).is_err() {
-                            break;
-                        }
-                    }
-                });
+    // The receive loop ticks the runner's watchdog: once it has ticked, going
+    // quiet for the stall window is an exit, so a wedged browse restarts.
+    loop {
+        apk_plugin_runner::tick();
+        match ad_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(ad) => {
+                bus_hook.observe(&ad);
+                ctl.feed(ad);
             }
-            Err(e) => eprintln!("   ⚠️  [DANTE] cannot browse {stype}: {e}"),
-        }
-    }
-    drop(tx);
-
-    println!("🚀 [DANTE] browsing {:?}", DANTE_SERVICES);
-
-    // A Dante device advertises several of these services; accumulate which ones
-    // each device offers so the table shows one row per device, not four.
-    let mut services_seen: std::collections::HashMap<String, std::collections::BTreeSet<String>> =
-        std::collections::HashMap::new();
-    // Channel names per device, so 16 `_netaudio-chan` advertisements become a
-    // channel COUNT on one device row rather than 16 rows.
-    let mut channels_seen: std::collections::HashMap<String, std::collections::BTreeSet<String>> =
-        std::collections::HashMap::new();
-    // Identity arrives on the `arc` service; `chan` advertisements carry none.
-    // Remember the good values so a later channel update cannot overwrite them
-    // with "Unknown".
-    // What was last published per topic, and when each device and channel
-    // arrived. A Dante box advertises `arc`, `cmc`, `dbc` and one service per
-    // channel, all re-announcing continuously — so a 32-channel desk used to
-    // rewrite its whole tree several times a second and print a line each time.
-    let mut published: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
-    let mut arrived = presence::Presence::new();
-    let mut identity_seen: std::collections::HashMap<String, (String, String)> =
-        std::collections::HashMap::new();
-    // The devices as one presence document each (PLAN-3318.01), through
-    // `apk_plugin_runner::presence`. DEVICES ONLY — the
-    // per-channel topics below stay where they are. A channel is a flow, not a
-    // device, which `split_instance` already spends a paragraph on: sixteen
-    // NMOS Devices for one sixteen-channel interface is exactly the row
-    // explosion that function exists to have stopped.
-    //
-    // DEPARTURES. mdns-sd resolves a device again only when its record changes,
-    // so presence here is departures-only (`config.ini`): a device goes offline
-    // when the LAST of its advertisements — `arc`, `cmc`, `dbc`, every channel —
-    // is removed, by goodbye or by a lapsed TTL. `advertised` is which mDNS
-    // instances each device still has; `reported` is the id presence was told
-    // for it (the id moves from the name to the MAC once the ARP cache answers,
-    // and the name id is retired then); `macs` keeps that MAC once known.
-    let mut advertised: std::collections::HashMap<String, std::collections::BTreeSet<String>> =
-        std::collections::HashMap::new();
-    let mut reported: std::collections::HashMap<String, std::collections::BTreeSet<String>> =
-        std::collections::HashMap::new();
-    let mut macs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-
-    while let Ok((stype, event)) = rx.recv() {
-        if let ServiceEvent::ServiceRemoved(_, fullname) = &event {
-            let instance = fullname
-                .split_once("._")
-                .map(|(s, _)| s.to_string())
-                .unwrap_or_else(|| fullname.clone());
-            let (device, _) = split_instance(&instance);
-            if let Some(left) = advertised.get_mut(&device) {
-                left.remove(fullname);
-                if left.is_empty() {
-                    advertised.remove(&device);
-                    println!("   👋 [DANTE] {device} stopped advertising");
-                    for id in reported.remove(&device).unwrap_or_default() {
-                        apk_plugin_runner::presence::gone(&id);
-                    }
-                }
-            }
-            continue;
-        }
-        if let ServiceEvent::ServiceResolved(info) = event {
-            let addresses: Vec<String> =
-                info.get_addresses().iter().map(|a| a.to_string()).collect();
-            let host = info.get_hostname().trim_end_matches('.').to_string();
-            let fullname = info.get_fullname().to_string();
-            let instance = fullname
-                .split_once("._")
-                .map(|(s, _)| s.to_string())
-                .unwrap_or_else(|| fullname.clone());
-            let (device, channel) = split_instance(&instance);
-            advertised.entry(device.clone()).or_default().insert(fullname.clone());
-            if let Some(ch) = channel.clone() {
-                channels_seen.entry(device.clone()).or_default().insert(ch);
-            }
-
-            // Short tag: "_netaudio-arc._udp.local." -> "arc"
-            let tag = stype
-                .trim_start_matches("_netaudio-")
-                .split('.')
-                .next()
-                .unwrap_or(&stype)
-                .to_string();
-            let entry = services_seen.entry(device.clone()).or_default();
-            entry.insert(tag);
-            let services = entry.iter().cloned().collect::<Vec<_>>().join(", ");
-
-            // TXT carries the useful identity: mf=PreSonus, model=…, versions.
-            let mut txt = std::collections::HashMap::new();
-            for prop in info.get_properties().iter() {
-                txt.insert(prop.key().to_ascii_lowercase(), prop.val_str().to_string());
-            }
-            let get = |k: &str| txt.get(k).cloned().unwrap_or_default();
-            // Only the `arc` service carries mf/model. Keep the best value seen
-            // so far rather than letting a channel advertisement blank it out.
-            let mf_now = get("mf");
-            let model_now = {
-                let m = get("model");
-                let info_s = get("router_info");
-                if !info_s.is_empty() { info_s } else { m }
-            };
-            let known = identity_seen.entry(device.clone()).or_default();
-            if !mf_now.is_empty() { known.0 = mf_now; }
-            if !model_now.is_empty() { known.1 = model_now; }
-            let manufacturer = if known.0.is_empty() { "Unknown".to_string() } else { known.0.clone() };
-            let model = if known.1.is_empty() { "Unknown".to_string() } else { known.1.clone() };
-            // `values` below takes these by move; the DeviceRecord needs them too.
-            let identity = (manufacturer.clone(), model.clone());
-            let advertised_services = services.clone();
-            let channel_count = channels_seen.get(&device).map(|c| c.len()).unwrap_or(0);
-
-            // Channel advertisement: publish its own parameters UNDER the device,
-            // then stop — a channel is not a device and must not overwrite the
-            // device row's identity with its own thinner TXT.
-            if let Some(ch) = channel {
-                let mut ctxt = std::collections::HashMap::new();
-                for prop in info.get_properties().iter() {
-                    ctxt.insert(prop.key().to_ascii_lowercase(), prop.val_str().to_string());
-                }
-                let cg = |k: &str| ctxt.get(k).cloned().unwrap_or_default();
-                let cprefix = format!(
-                    "APK.audio/System/Protocols/dante/Device/{}/Channel/{}",
-                    sanitize_segment(&device), sanitize_segment(&ch)
-                );
-                let cvalues = [
-                    ch.clone(),
-                    device.clone(),
-                    cg("id"),
-                    cg("rate"),
-                    { let e = cg("enc"); if e.is_empty() { cg("en") } else { e } },
-                    latency_ms(&cg("latency_ns")),
-                    cg("fpp"),
-                    cg("nchan"),
-                    cg("nred"),
-                    presence::ONLINE_NOW.to_string(),
-                    arrived.since(&cprefix, now_secs()).to_string(),
-                ];
-                for (key, value) in CHANNEL_KEYS.iter().zip(cvalues) {
-                    let topic = format!("{cprefix}/{key}");
-                    if published.get(&topic).is_some_and(|prev| *prev == value) {
-                        continue;
-                    }
-                    published.insert(topic.clone(), value.clone());
-                    let _ = mqtt_client.publish(
-                        topic,
-                        rumqttc::QoS::AtLeastOnce,
-                        true,
-                        value.into_bytes(),
-                    );
-                }
-                continue;
-            }
-
-            let prefix = format!(
-                "APK.audio/System/Protocols/dante/Device/{}",
-                sanitize_segment(&device)
-            );
-            let values = [
-                device.clone(),
-                manufacturer,
-                model,
-                "Dante (mDNS)".to_string(),
-                services,
-                if channel_count > 0 { channel_count.to_string() } else { "-".to_string() },
-                addresses.join(", "),
-                vendors
-                    .mac_of_any(addresses.iter().map(String::as_str))
-                    .map(|m| m.to_string())
-                    .unwrap_or_else(|| "-".to_string()),
-                vendors
-                    .vendor_of_any(addresses.iter().map(String::as_str))
-                    .unwrap_or_else(|| "-".to_string()),
-                info.get_port().to_string(),
-                host.clone(),
-                "identified".to_string(),
-                presence::ONLINE_NOW.to_string(),
-                arrived.since(&prefix, now_secs()).to_string(),
-            ];
-            // The same device as presence.
-            //
-            // IDENTITY IS THE DANTE DEVICE NAME, which is the join key this
-            // whole loop is built on — `arc`, `cmc`, `dbc` and every channel
-            // advertisement fold into it. It is what a Dante controller shows
-            // and what an operator renames deliberately; the addresses are
-            // DHCP's business and must not decide identity.
-            let sighting = {
-                let mut sighting = Sighting::new("dante", &device)
-                    .class("Audio Interface")
-                    .made_by(&identity.0, &identity.1)
-                    .notes(&format!(
-                        "{channel_count} channel(s) @ {host}; services: {advertised_services}"
-                    ))
-                    .status(DeviceRecordStatus::Identified);
-                // The FIRST MAC this device answered with is kept: each resolve
-                // carries only that advertisement's addresses, so a lookup can
-                // miss on one and hit on the next, and the id must not follow.
-                let mac = macs.get(&device).cloned().or_else(|| {
-                    vendors.mac_of_any(addresses.iter().map(String::as_str)).map(|m| m.to_string())
-                });
-                if let Some(mac) = mac {
-                    macs.insert(device.clone(), mac.clone());
-                    sighting = sighting.serial(&mac);
-                }
-                sighting
-            };
-            apk_plugin_runner::presence::seen(&sighting, Some(&prefix));
-            // One device, one document: the name id it was said under before
-            // the MAC was known is retired, not left online for ever.
-            let id = sighting.device_id();
-            let ids = reported.entry(device.clone()).or_default();
-            for old in ids.iter().filter(|old| **old != id) {
-                apk_plugin_runner::presence::retire(old, &sighting);
-            }
-            ids.clear();
-            ids.insert(id);
-
-            let mut wrote = 0usize;
-            for (key, value) in DEVICE_KEYS.iter().zip(values) {
-                let topic = format!("{prefix}/{key}");
-                if published.get(&topic).is_some_and(|prev| *prev == value) {
-                    continue;
-                }
-                published.insert(topic.clone(), value.clone());
-                wrote += 1;
-                let _ = mqtt_client.publish(
-                    topic,
-                    rumqttc::QoS::AtLeastOnce,
-                    true,
-                    value.into_bytes(),
-                );
-            }
-            // Only when it is news. The services and channel count accumulate
-            // as advertisements arrive, so the early lines are real progress
-            // and the rest were the same sentence over and over.
-            if wrote > 0 {
-                println!("   ✅ [DANTE] {device} @ {host} — services: {}, channels: {channel_count}",
-                    services_seen.get(&device).map(|s| s.len()).unwrap_or(0));
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                eprintln!("❌ [DANTE] the mDNS browser stopped");
+                break;
             }
         }
     }
+    browser.stop();
+    for l in &listeners {
+        l.stop();
+    }
+    ctl.shutdown();
+}
+
+/// Bind UDP `CONTROLLER_METERING_PORT` (8751) and hand every datagram to the
+/// controller. A bind failure is a warning, not an exit: metering is the one
+/// feature a controller can lose and still be a controller.
+fn spawn_metering_listener(ctl: controller::ControllerHandle) {
+    let socket = match std::net::UdpSocket::bind(("0.0.0.0", protocol::CONTROLLER_METERING_PORT)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("   ⚠️  [DANTE] metering port {} not bound: {e}", protocol::CONTROLLER_METERING_PORT);
+            return;
+        }
+    };
+    let _ = std::thread::Builder::new().name("dante:metering".into()).spawn(move || {
+        let mut buf = [0u8; 2048];
+        loop {
+            match socket.recv_from(&mut buf) {
+                Ok((n, from)) => ctl.feed_metering(from.ip(), &buf[..n]),
+                Err(e) => {
+                    eprintln!("   ⚠️  [DANTE] metering socket: {e}");
+                    return;
+                }
+            }
+        }
+    });
+}
+
+/// The old entry point's name, kept so a binary or orchestrator roster that
+/// still says `run_browse_agent` gets the controller rather than a link error.
+/// Browsing is now the controller's first act, not a separate loop.
+pub fn run_browse_agent(mqtt_host: &str, mqtt_port: u16) {
+    run_controller_agent(mqtt_host, mqtt_port)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use apkaudio_contracts::topics::sanitize_segment;
     use apkaudio_ravenna::sdp;
 
     /// The bug this guards: a 16-channel interface produced 16 device rows.
+    /// The splitter lives in the browser now; the guarantee is still this crate's.
     #[test]
     fn channel_advertisements_resolve_to_their_device() {
         assert_eq!(
-            split_instance("Ch10@Metro16-DANTE2AVB"),
+            browser::split_instance("Ch10@Metro16-DANTE2AVB"),
             ("Metro16-DANTE2AVB".to_string(), Some("Ch10".to_string()))
         );
         // A device-level service has no channel part.
-        assert_eq!(
-            split_instance("Metro16-DANTE2AVB"),
-            ("Metro16-DANTE2AVB".to_string(), None)
-        );
-    }
-
-    #[test]
-    fn latency_is_reported_in_milliseconds() {
-        // Dante's own value from the bench.
-        assert_eq!(latency_ms("1000000"), "1");
-        assert_eq!(latency_ms("250000"), "0.250");
-        assert_eq!(latency_ms(""), "-");
-        assert_eq!(latency_ms("garbage"), "-");
+        assert_eq!(browser::split_instance("Metro16-DANTE2AVB"), ("Metro16-DANTE2AVB".to_string(), None));
     }
 
     #[test]
@@ -462,6 +450,121 @@ mod tests {
         assert_eq!(stream.channels, 2);
         assert_eq!(stream.destination, "239.5.44.173");
         assert_eq!(stream.format_summary(), "L24 48000Hz 2ch");
+    }
+
+    #[test]
+    fn the_shipped_config_is_read_only_and_readable() {
+        let s = Settings::from_ini(CONFIG_INI);
+        assert!(!s.control_enabled, "the shipped default must only watch");
+        assert!(!s.metering_effective());
+        assert!(s.heartbeat && s.notifications);
+    }
+
+    #[test]
+    fn settings_parse_and_a_typo_only_ever_does_less() {
+        let s = Settings::from_ini(
+            "[dante]\ncontrol_enabled = true\nmetering = yes\nmeter_interval_ms = 250\nrefresh_interval_s = 30\nheartbeat = off\n",
+        );
+        assert!(s.control_enabled && s.metering_effective());
+        assert_eq!(s.meter_interval, Duration::from_millis(250));
+        assert_eq!(s.refresh_interval, Some(Duration::from_secs(30)));
+        assert!(!s.heartbeat);
+        let typo = Settings::from_ini("[dante]\ncontrol_enabled = ture\nmetering = true\n");
+        assert!(!typo.control_enabled);
+        assert!(!typo.metering_effective(), "metering is a write; read-only forces it off");
+    }
+
+    #[test]
+    fn read_only_puts_the_veto_first() {
+        let (tx, _rx) = mpsc::channel();
+        let bus = Arc::new(bus::BusHook::new(
+            tx,
+            bus::BusConfig { presence: false, ..bus::BusConfig::default() },
+            Box::new(|_: &[String]| (None, None)),
+        ));
+        let ro = build_hooks(&Settings::default(), bus.clone());
+        assert_eq!(ro.names(), vec!["read_only", "bus"]);
+        let cmd = model::Command::SetLatency { device: "Desk".into(), latency_us: 1000 };
+        assert!(ro.check(&cmd, None).is_err());
+        let rw = build_hooks(&Settings { control_enabled: true, ..Settings::default() }, bus);
+        assert_eq!(rw.names(), vec!["bus"]);
+        assert!(rw.check(&cmd, None).is_ok());
+    }
+
+    /// The whole read-only promise, end to end through the real intake and a
+    /// real controller: a write on the bus is answered with a refusal and NOT
+    /// ONE datagram leaves. A mock transport records what would have.
+    #[test]
+    fn a_read_only_controller_answers_a_write_and_sends_nothing() {
+        let (tx, rx) = mpsc::channel();
+        let bus = Arc::new(bus::BusHook::new(
+            tx,
+            bus::BusConfig { presence: false, ..bus::BusConfig::default() },
+            Box::new(|_: &[String]| (None, None)),
+        ));
+        let mock = Arc::new(transport::MockTransport::new());
+        let config = controller::ControllerConfig {
+            heartbeat: false,
+            notifications: false,
+            refresh_interval: Duration::ZERO,
+            request_timeout: Duration::from_millis(5),
+            retries: 0,
+            ..controller::ControllerConfig::default()
+        };
+        let ctl = controller::ControllerHandle::start(config, mock.clone(), build_hooks(&Settings::default(), bus));
+        // The device must be KNOWN, or the command fails as "unknown device"
+        // before any veto is asked. Its interrogation reads go to the mock and
+        // time out — reads are allowed in read-only mode; writes are not.
+        ctl.feed(model::Advertisement::Resolved {
+            service: "arc".into(),
+            fullname: "Desk._netaudio-arc._udp.local.".into(),
+            device: "Desk".into(),
+            channel: None,
+            hostname: "Desk.local.".into(),
+            addresses: vec!["127.0.0.1".parse().unwrap()],
+            port: 4440,
+            txt: Default::default(),
+        });
+        for _ in 0..200 {
+            if ctl.device("Desk").is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let result = handle_command(
+            &ctl,
+            br#"{"op":"subscribe","id":7,"rx_device":"Desk","rx_channel":1,"tx_device":"Stagebox","tx_channel":"Ch1"}"#,
+        );
+        ctl.shutdown();
+        assert_eq!(result.topic, bus::command_result_topic());
+        assert!(!result.retain);
+        let v: serde_json::Value = serde_json::from_slice(&result.payload).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["id"], 7);
+        assert!(v["detail"].as_str().unwrap_or_default().contains("read_only"), "{v}");
+        // A subscribe request carries the transmitter's name; no datagram did.
+        let wrote = mock.sent().into_iter().any(|(_, _, bytes)| bytes.windows(8).any(|w| w == b"Stagebox"));
+        assert!(!wrote, "a read-only controller transmitted a subscribe");
+        // The veto is also an event on the bus.
+        let events: Vec<bus::Publication> = rx.try_iter().filter(|p| p.topic == bus::event_topic()).collect();
+        assert!(events.iter().any(|p| p.payload_str().contains("command_completed")));
+    }
+
+    #[test]
+    fn a_payload_that_is_not_a_command_still_gets_an_answer() {
+        let mock = Arc::new(transport::MockTransport::new());
+        let config = controller::ControllerConfig {
+            heartbeat: false,
+            notifications: false,
+            refresh_interval: Duration::ZERO,
+            ..controller::ControllerConfig::default()
+        };
+        let ctl = controller::ControllerHandle::start(config, mock, hooks::Hooks::new());
+        let r = handle_command(&ctl, br#"{"op":"reboot_everything","id":"x"}"#);
+        ctl.shutdown();
+        let v: serde_json::Value = serde_json::from_slice(&r.payload).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["id"], "x");
     }
 }
 

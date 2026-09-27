@@ -181,3 +181,60 @@ pub(crate) fn request_ids(bytes: &[u8]) -> Result<(u16, u16), ProtocolError> {
     }
     Ok((protocol_id, opcode))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::hex;
+    use super::*;
+    use crate::protocol::arc::fixtures::DEVICE_NAME_AVIO_AES3;
+    use crate::protocol::arc::{OPCODE_DEVICE_NAME, OPCODE_DEVICE_NAME_SET, OPCODE_DEVICE_SETTINGS_SET, OPCODE_TX_CHANNELS};
+    use crate::protocol::{RESULT_ERROR, RESULT_LOCK_REJECTION};
+
+    #[test]
+    fn envelope_splits_header_and_checks_length() {
+        let d = hex(DEVICE_NAME_AVIO_AES3);
+        let env = envelope(&d).unwrap();
+        assert_eq!((env.protocol_id, env.length, env.transaction_id), (0x27FF, 0x16, 0));
+        assert_eq!((env.opcode, env.result_code), (OPCODE_DEVICE_NAME, RESULT_SUCCESS));
+        assert_eq!(env.body, b"avio-aes3-1\0");
+        assert_eq!(envelope(&d[..9]), Err(ProtocolError::Truncated { needed: 10, got: 9 }));
+        let mut lying = d.clone();
+        lying[3] = 0x15;
+        assert_eq!(envelope(&lying), Err(ProtocolError::BadLength));
+    }
+
+    #[test]
+    fn check_maps_results() {
+        let ok = encode_reply(PROTOCOL_ARC, 7, OPCODE_DEVICE_NAME_SET, RESULT_SUCCESS, &[]);
+        assert_eq!(check(&ok, OPCODE_DEVICE_NAME_SET).unwrap().transaction_id, 7);
+        let more = encode_reply(PROTOCOL_ARC_2809, 7, OPCODE_TX_CHANNELS, RESULT_MORE_PAGES, &[0, 0]);
+        assert!(check(&more, OPCODE_TX_CHANNELS).is_ok());
+        for code in [RESULT_ERROR, RESULT_LOCK_REJECTION, 0x0030, RESULT_REQUEST] {
+            let no = encode_reply(PROTOCOL_ARC, 7, OPCODE_DEVICE_NAME_SET, code, &[]);
+            assert_eq!(check(&no, OPCODE_DEVICE_NAME_SET), Err(ProtocolError::Rejected { code }));
+        }
+        assert!(matches!(check(&ok, OPCODE_DEVICE_NAME), Err(ProtocolError::Unexpected { .. })));
+        let cmc = encode_reply(0x1200, 7, OPCODE_DEVICE_NAME_SET, RESULT_SUCCESS, &[]);
+        assert!(matches!(check(&cmc, OPCODE_DEVICE_NAME_SET), Err(ProtocolError::Unexpected { .. })));
+        // Reference result-code captures (modern family "front end unavailable").
+        let fe = hex("2809000a284a34000030");
+        assert_eq!(check(&fe, 0x3400), Err(ProtocolError::Rejected { code: 0x0030 }));
+        assert!(check(&hex("2801000a000111010001"), OPCODE_DEVICE_SETTINGS_SET).is_ok());
+    }
+
+    #[test]
+    fn build_and_encode_reply_are_symmetric() {
+        let req = build(PROTOCOL_ARC_2809, 0xBEEF, 0x1234, &[1, 2, 3]);
+        assert_eq!(req.port, DEVICE_ARC_PORT);
+        assert_eq!((req.protocol_id, req.opcode, req.transaction_id), (PROTOCOL_ARC_2809, 0x1234, 0xBEEF));
+        let env = envelope(&req.bytes).unwrap();
+        assert_eq!((env.result_code, env.body), (RESULT_REQUEST, &[1u8, 2, 3][..]));
+        let rep = encode_reply(PROTOCOL_ARC_2809, 0xBEEF, 0x1234, RESULT_SUCCESS, &[1, 2, 3]);
+        assert_eq!(&rep[..8], &req.bytes[..8]);
+        assert_eq!(envelope(&rep).unwrap().body, &[1, 2, 3]);
+        // Oversized bodies are clipped so the length field never lies.
+        let big = encode_reply(PROTOCOL_ARC, 0, 0, 1, &vec![0; 70_000]);
+        assert_eq!(big.len(), usize::from(u16::MAX));
+        assert!(envelope(&big).is_ok());
+    }
+}

@@ -463,14 +463,14 @@ fn validate_device_name(name: &str) -> Result<(), ProtocolError> {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         && !name.starts_with('-')
         && !name.ends_with('-');
-    if ok { Ok(()) } else { Err(malformed(&format!("invalid Dante device name {name:?}"))) }
+    if ok { Ok(()) } else { Err(malformed(format!("invalid Dante device name {name:?}"))) }
 }
 
 /// A TX channel as referenced in a subscription: 1–31 printable ASCII
 /// (firmware labels like `Output 01` carry spaces).
 fn validate_channel_reference(name: &str) -> Result<(), ProtocolError> {
     let ok = !name.is_empty() && name.len() <= 31 && name.bytes().all(|b| b.is_ascii_graphic() || b == b' ');
-    if ok { Ok(()) } else { Err(malformed(&format!("invalid Dante channel name {name:?}"))) }
+    if ok { Ok(()) } else { Err(malformed(format!("invalid Dante channel name {name:?}"))) }
 }
 
 /// Legacy subscribe (0x27FF / 0x3010): route `tx_channel@tx_device` into

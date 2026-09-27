@@ -16,11 +16,6 @@
 //! verdict — `0x0001` success, `0x8112` success-with-more-pages, anything else
 //! a refusal. That symmetry is why [`build`] and [`encode_reply`] take the
 //! same arguments and [`Envelope::body`] means the same thing for both.
-//!
-//! [`frame8`] and [`reply`] are the subscription/flows codec's older forms
-//! (an 8-byte request header whose body carries the reserved word; a reply
-//! that does not clip its body). They stay, byte-for-byte, until those
-//! modules move to [`build`] / [`encode_reply`].
 
 use super::super::bytes::{put_u16, read_u16};
 use super::super::{
@@ -145,30 +140,6 @@ pub fn build(protocol_id: u16, txn: u16, opcode: u16, body: &[u8]) -> Request {
 /// A reply datagram — what a device (the simulator) sends back.
 pub fn encode_reply(protocol_id: u16, txn: u16, opcode: u16, result_code: u16, body: &[u8]) -> Vec<u8> {
     frame(protocol_id, txn, opcode, result_code, body)
-}
-
-/// An ARC request: protocol, total length, transaction, opcode, body (the
-/// body starts with the reserved result word).
-pub(crate) fn frame8(protocol_id: u16, txn: u16, opcode: u16, body: &[u8]) -> Request {
-    let mut bytes = Vec::with_capacity(8 + body.len());
-    bytes.extend_from_slice(&protocol_id.to_be_bytes());
-    bytes.extend_from_slice(&((8 + body.len()).min(usize::from(u16::MAX)) as u16).to_be_bytes());
-    bytes.extend_from_slice(&txn.to_be_bytes());
-    bytes.extend_from_slice(&opcode.to_be_bytes());
-    bytes.extend_from_slice(body);
-    Request { port: DEVICE_ARC_PORT, protocol_id, opcode, transaction_id: txn, bytes }
-}
-
-/// An ARC reply: request header + result code + body.
-pub(crate) fn reply(protocol_id: u16, txn: u16, opcode: u16, result_code: u16, body: &[u8]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(10 + body.len());
-    bytes.extend_from_slice(&protocol_id.to_be_bytes());
-    bytes.extend_from_slice(&((10 + body.len()).min(usize::from(u16::MAX)) as u16).to_be_bytes());
-    bytes.extend_from_slice(&txn.to_be_bytes());
-    bytes.extend_from_slice(&opcode.to_be_bytes());
-    bytes.extend_from_slice(&result_code.to_be_bytes());
-    bytes.extend_from_slice(body);
-    bytes
 }
 
 /// Validate an 8-byte request header (no result code) → (protocol, opcode).

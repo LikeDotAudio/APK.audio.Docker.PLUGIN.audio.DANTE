@@ -11,7 +11,6 @@ use super::errors::malformed;
 /// Modern media type for audio.
 pub const MEDIA_TYPE_AUDIO: u16 = 3;
 /// Modern media type for video.
-#[allow(dead_code)] // adopted by flows (PLAN-3341.01)
 pub(crate) const MEDIA_TYPE_VIDEO: u16 = 4;
 /// The 6 trailing bytes Dante Controller puts on every 2.8.9 status query.
 pub(crate) const QUERY_TRAILER_2809: [u8; 6] = [0x83, 0x02, 0x83, 0x06, 0x03, 0x10];

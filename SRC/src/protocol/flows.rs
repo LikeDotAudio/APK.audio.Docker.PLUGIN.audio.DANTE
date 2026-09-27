@@ -33,8 +33,12 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
-use super::wire::{self, cstr_at, expect, frame, r16, r32};
-use super::wire::{envelope::is_modern, errors::malformed};
+use super::bytes::{read_u16, read_u32};
+use super::wire::envelope::{HEADER_SIZE, build, encode_reply, envelope, expect, is_modern, request_ids};
+use super::wire::errors::malformed;
+use super::wire::paging::{channel_query_body, page_start};
+use super::wire::records::{MEDIA_TYPE_AUDIO, MEDIA_TYPE_VIDEO, QUERY_TRAILER_2809, modern_counts, no_overlap, pointer_table};
+use super::wire::strings::cstr_at;
 use super::{Page, ProtocolError, Request};
 use crate::model::{Direction, Flow};
 
@@ -57,9 +61,6 @@ pub const CREATE_OPTIONS_2809: u16 = 0x0001;
 /// Media-local flow id of every captured 2.8.9 allocation.
 pub const CREATE_MEDIA_LOCAL_ID_2809: u16 = 2;
 
-const HEADER: usize = 10;
-const MEDIA_TYPE_AUDIO: u16 = 3;
-const MEDIA_TYPE_VIDEO: u16 = 4;
 const LEGACY_FLOW_FIXED: usize = 16;
 const MAX_MODERN_FLOW_PACKET: usize = 1400;
 
@@ -67,28 +68,21 @@ fn legacy_flow_ids() -> [(u16, u16); 2] {
     [(super::PROTOCOL_ARC_2729, OPCODE_TX_FLOWS), (super::PROTOCOL_ARC_2801, OPCODE_TX_FLOWS)]
 }
 
-fn page_start(page: u16) -> u16 {
-    page.saturating_mul(FLOWS_PER_PAGE).saturating_add(1)
-}
-
-/// `0000 | 0001 <start> 0000` — the legacy flow query body, from flow
-/// `start` (1-based).
+/// `0001 <start> 0000` after the header — the legacy flow query body, from
+/// flow `start` (1-based).
 fn legacy_query(opcode: u16, txn: u16, start: u16) -> Request {
-    let mut body = [0u8; 8];
-    body[3] = 0x01;
-    body[4..6].copy_from_slice(&start.max(1).to_be_bytes());
-    frame(super::PROTOCOL_ARC_2729, txn, opcode, &body)
+    build(super::PROTOCOL_ARC_2729, txn, opcode, &channel_query_body(start.max(1), 0))
 }
 
 /// Legacy TX flow page `page` (flow `page*16+1` first) — 0x2729 / 0x2200.
 /// Devices hold at most 32 flows, so pages 0 and 1 are the useful ones.
 pub fn request_tx_flows(txn: u16, page: u16) -> Request {
-    legacy_query(OPCODE_TX_FLOWS, txn, page_start(page))
+    legacy_query(OPCODE_TX_FLOWS, txn, page_start(page, FLOWS_PER_PAGE))
 }
 
 /// Legacy RX flow page `page` — 0x2729 / 0x3200.
 pub fn request_rx_flows(txn: u16, page: u16) -> Request {
-    legacy_query(OPCODE_RX_FLOWS, txn, page_start(page))
+    legacy_query(OPCODE_RX_FLOWS, txn, page_start(page, FLOWS_PER_PAGE))
 }
 
 /// Legacy TX flows from flow `start` (1-based). Upstream pages by "highest
@@ -193,9 +187,9 @@ pub fn request_tx_flows_2809(protocol_id: u16, txn: u16) -> Result<Request, Prot
     if !is_modern(protocol_id) {
         return Err(malformed("modern flow queries need ARC 0x2809 or 0x280F"));
     }
-    let mut body = [0u8; 26];
-    body[8..14].copy_from_slice(&[0x00, 0x01, 0x00, 0x01, 0x00, 0x01]);
-    Ok(frame(protocol_id, txn, OPCODE_TX_FLOWS_2809, &body))
+    let mut body = [0u8; 24];
+    body[6..12].copy_from_slice(&[0x00, 0x01, 0x00, 0x01, 0x00, 0x01]);
+    Ok(build(protocol_id, txn, OPCODE_TX_FLOWS_2809, &body))
 }
 
 /// Modern RX flow status (0x3600) from flow `start` (1-based).
@@ -203,13 +197,13 @@ pub fn request_rx_flows_2809(protocol_id: u16, txn: u16, start: u16) -> Result<R
     if !is_modern(protocol_id) || start == 0 {
         return Err(malformed("modern rx flow queries need ARC 0x2809/0x280F and start >= 1"));
     }
-    let mut body = [0u8; 26];
-    body[8..10].copy_from_slice(&1u16.to_be_bytes());
-    body[10..12].copy_from_slice(&start.to_be_bytes());
+    let mut body = [0u8; 24];
+    body[6..8].copy_from_slice(&1u16.to_be_bytes());
+    body[8..10].copy_from_slice(&start.to_be_bytes());
     if protocol_id == super::PROTOCOL_ARC_2809 {
-        body[20..26].copy_from_slice(&[0x83, 0x02, 0x83, 0x06, 0x03, 0x10]);
+        body[18..24].copy_from_slice(&QUERY_TRAILER_2809);
     }
-    Ok(frame(protocol_id, txn, OPCODE_RX_FLOW_STATUS_2809, &body))
+    Ok(build(protocol_id, txn, OPCODE_RX_FLOW_STATUS_2809, &body))
 }
 
 /// `08 02 port ipv4` (8 bytes) or `04 02 port` (4 bytes) at `at`.
@@ -218,7 +212,7 @@ fn endpoint(b: &[u8], at: usize) -> Option<(Option<IpAddr>, u16)> {
     if b.get(at + 1) != Some(&2) {
         return None;
     }
-    let port = r16(b, at + 2)?;
+    let port = read_u16(b, at + 2)?;
     match len {
         8 => {
             let ip = b.get(at + 4..at + 8)?;
@@ -229,12 +223,28 @@ fn endpoint(b: &[u8], at: usize) -> Option<(Option<IpAddr>, u16)> {
     }
 }
 
+/// Write the descriptor [`endpoint`] reads: `08 02 port ipv4` with an
+/// address, `04 02 port` without.
+fn put_endpoint(out: &mut Vec<u8>, v4: Option<Ipv4Addr>, port: u16) {
+    match v4 {
+        Some(a) => {
+            out.extend_from_slice(&[8, 2]);
+            out.extend_from_slice(&port.to_be_bytes());
+            out.extend_from_slice(&a.octets());
+        }
+        None => {
+            out.extend_from_slice(&[4, 2]);
+            out.extend_from_slice(&port.to_be_bytes());
+        }
+    }
+}
+
 // ── TX flows ───────────────────────────────────────────────────────────────
 
 /// Parse TX flows — legacy (0x2729/0x2801 · 0x2200) or modern
 /// (0x2809/0x280F · 0x2600), whichever the reply is.
 pub fn parse_tx_flows(bytes: &[u8]) -> Result<Page<Flow>, ProtocolError> {
-    let env = wire::envelope(bytes)?;
+    let env = envelope(bytes)?;
     if is_modern(env.protocol_id) && env.opcode == OPCODE_TX_FLOWS_2809 {
         return parse_tx_flows_2809(bytes);
     }
@@ -259,22 +269,22 @@ pub fn parse_tx_flows(bytes: &[u8]) -> Result<Page<Flow>, ProtocolError> {
 fn legacy_record_offsets(body: &[u8], ascending: bool) -> Result<Vec<usize>, ProtocolError> {
     let (max, count) = match body {
         [m, c, ..] => (usize::from(*m), usize::from(*c)),
-        _ => return Err(ProtocolError::Truncated { needed: HEADER + 2, got: HEADER + body.len() }),
+        _ => return Err(ProtocolError::Truncated { needed: HEADER_SIZE + 2, got: HEADER_SIZE + body.len() }),
     };
     if !(1..=32).contains(&max) || count > max {
         return Err(malformed("flow page count exceeds its capacity"));
     }
     let records_start = 2 + 2 * max;
     if body.len() < records_start {
-        return Err(ProtocolError::Truncated { needed: HEADER + records_start, got: HEADER + body.len() });
+        return Err(ProtocolError::Truncated { needed: HEADER_SIZE + records_start, got: HEADER_SIZE + body.len() });
     }
     let mut offsets: Vec<usize> = Vec::with_capacity(count);
     for i in 0..max {
-        let p = usize::from(r16(body, 2 + 2 * i).unwrap_or(0));
+        let p = usize::from(read_u16(body, 2 + 2 * i).unwrap_or(0));
         if p == 0 {
             continue;
         }
-        let at = p.checked_sub(HEADER).ok_or_else(|| malformed("flow record pointer inside the header"))?;
+        let at = p.checked_sub(HEADER_SIZE).ok_or_else(|| malformed("flow record pointer inside the header"))?;
         let bad_order = if ascending { offsets.last().is_some_and(|l| at <= *l) } else { offsets.contains(&at) };
         if at < records_start || at >= body.len() || bad_order {
             return Err(malformed("flow record pointer out of range"));
@@ -293,11 +303,11 @@ fn legacy_tx_record(body: &[u8], at: usize, end: usize) -> Result<Flow, Protocol
     if at + LEGACY_FLOW_FIXED > end {
         return Err(malformed("tx flow record shorter than its fixed part"));
     }
-    let f16 = |o: usize| r16(body, at + o).unwrap_or(0); // in bounds: checked above
+    let f16 = |o: usize| read_u16(body, at + o).unwrap_or(0); // in bounds: checked above
     let id = f16(0);
     let kind = f16(2);
-    let rate = r32(body, at + 4).unwrap_or(0);
-    let encoding = r32(body, at + 8).unwrap_or(0);
+    let rate = read_u32(body, at + 4).unwrap_or(0);
+    let encoding = read_u32(body, at + 8).unwrap_or(0);
     let pointer_words = usize::from(f16(12));
     let count = usize::from(f16(14));
     if count == 0 {
@@ -316,7 +326,7 @@ fn legacy_tx_record(body: &[u8], at: usize, end: usize) -> Result<Flow, Protocol
     let mut channels = Vec::new();
     if multicast {
         for i in 0..count {
-            let c = r16(body, channels_at + 2 * i).unwrap_or(0);
+            let c = read_u16(body, channels_at + 2 * i).unwrap_or(0);
             if c != 0 && channels.contains(&c) {
                 return Err(malformed("tx flow names a channel twice"));
             }
@@ -327,7 +337,7 @@ fn legacy_tx_record(body: &[u8], at: usize, end: usize) -> Result<Flow, Protocol
     // 239.255.69.103:4321); advisory, so a bad one is simply not an address.
     let (address, port) = (0..pointer_words)
         .filter_map(|i| {
-            let p = usize::from(r16(body, at + LEGACY_FLOW_FIXED + 2 * i)?).checked_sub(HEADER)?;
+            let p = usize::from(read_u16(body, at + LEGACY_FLOW_FIXED + 2 * i)?).checked_sub(HEADER_SIZE)?;
             (p >= at && p + 8 <= end).then(|| endpoint(body, p)).flatten()
         })
         .next()
@@ -353,13 +363,13 @@ fn parse_tx_flows_2809(bytes: &[u8]) -> Result<Page<Flow>, ProtocolError> {
     let env = expect(bytes, &[(super::PROTOCOL_ARC_2809, OPCODE_TX_FLOWS_2809), (super::PROTOCOL_ARC_280F, OPCODE_TX_FLOWS_2809)])?;
     let more = env.result_code == super::RESULT_MORE_PAGES;
     if env.body.len() < 12 {
-        return Err(ProtocolError::Truncated { needed: HEADER + 12, got: bytes.len() });
+        return Err(ProtocolError::Truncated { needed: HEADER_SIZE + 12, got: bytes.len() });
     }
-    let (max, count) = super::wire::records::modern_counts(bytes)?;
+    let (max, count) = modern_counts(bytes)?;
     if !(1..=32).contains(&max) || count > max {
         return Err(malformed("flow status count exceeds its capacity"));
     }
-    let pointers = wire::pointer_table(bytes, 18, count)?;
+    let pointers = pointer_table(bytes, 18, count)?;
     let mut flows: Vec<Flow> = Vec::with_capacity(pointers.len());
     let mut ranges = Vec::with_capacity(pointers.len());
     for ptr in pointers {
@@ -372,7 +382,7 @@ fn parse_tx_flows_2809(bytes: &[u8]) -> Result<Page<Flow>, ProtocolError> {
         ranges.push((at, geometry.end));
         flows.push(flow);
     }
-    wire::no_overlap(ranges)?;
+    no_overlap(ranges)?;
     Ok(Page { items: flows, more })
 }
 
@@ -416,7 +426,7 @@ impl Segments {
     /// u16 at `off` within segment `i`, only if it fits inside the segment.
     fn u16(&self, b: &[u8], i: usize, off: usize) -> Option<u16> {
         let (start, end) = self.bounds(i)?;
-        (start + off + 2 <= end).then(|| r16(b, start + off)).flatten()
+        (start + off + 2 <= end).then(|| read_u16(b, start + off)).flatten()
     }
 
     /// The one segment shaped `[n, n+2] count ids… trailer`: the channel
@@ -434,7 +444,7 @@ impl Segments {
             if found.is_some() {
                 return Err(malformed("two channel-slot segments"));
             }
-            found = Some((0..usize::from(count)).map(|k| r16(b, start + 4 + 2 * k).unwrap_or(0)).collect());
+            found = Some((0..usize::from(count)).map(|k| read_u16(b, start + 4 + 2 * k).unwrap_or(0)).collect());
         }
         Ok(found.unwrap_or_default())
     }
@@ -460,8 +470,8 @@ fn modern_tx_record(b: &[u8], at: usize, g: &Segments) -> Result<Flow, ProtocolE
         return Err(malformed("flow format pointer out of range"));
     }
     let (sample_rate, encoding) = if media == MEDIA_TYPE_AUDIO {
-        let rate = r32(b, format_at).unwrap_or(0);
-        let enc = r32(b, format_at + 4).unwrap_or(0);
+        let rate = read_u32(b, format_at).unwrap_or(0);
+        let enc = read_u32(b, format_at + 4).unwrap_or(0);
         if rate == 0 || enc == 0 {
             return Err(malformed("audio flow without a format"));
         }
@@ -499,7 +509,7 @@ fn modern_tx_record(b: &[u8], at: usize, g: &Segments) -> Result<Flow, ProtocolE
 /// contributes each). Modern RX flows leave `channels` empty — upstream
 /// has not decoded the modern receiver mapping.
 pub fn parse_rx_flows(bytes: &[u8]) -> Result<Page<Flow>, ProtocolError> {
-    let env = wire::envelope(bytes)?;
+    let env = envelope(bytes)?;
     if is_modern(env.protocol_id) && env.opcode == OPCODE_RX_FLOW_STATUS_2809 {
         return parse_rx_flows_2809(bytes);
     }
@@ -527,7 +537,7 @@ fn legacy_rx_record(body: &[u8], at: usize, end: usize) -> Result<Flow, Protocol
     if at + 18 > end {
         return Err(malformed("rx flow record shorter than its fixed part"));
     }
-    let f16 = |o: usize| r16(body, at + o).unwrap_or(0); // in bounds: checked above
+    let f16 = |o: usize| read_u16(body, at + o).unwrap_or(0); // in bounds: checked above
     if f16(2) & 0x4000 != 0 {
         return Err(malformed("unsupported rx flow form"));
     }
@@ -541,8 +551,8 @@ fn legacy_rx_record(body: &[u8], at: usize, end: usize) -> Result<Flow, Protocol
         return Err(malformed("rx flow pointer table overruns its record"));
     }
     let target = |index: usize, size: usize| -> Result<(usize, usize), ProtocolError> {
-        let p = usize::from(r16(body, table + 2 * index).unwrap_or(0));
-        let off = p.checked_sub(HEADER).filter(|o| *o >= data && o + size <= end);
+        let p = usize::from(read_u16(body, table + 2 * index).unwrap_or(0));
+        let off = p.checked_sub(HEADER_SIZE).filter(|o| *o >= data && o + size <= end);
         off.map(|o| (o, o + size)).ok_or_else(|| malformed("rx flow pointer out of range"))
     };
     let mut ranges = Vec::new();
@@ -577,9 +587,9 @@ fn legacy_rx_record(body: &[u8], at: usize, end: usize) -> Result<Flow, Protocol
     }
     let (status, status_end) = target(endpoints + slots, 16)?;
     ranges.push((status, status_end));
-    wire::no_overlap(ranges)?;
-    let latency_ns = r32(body, status + 8).unwrap_or(0);
-    let rate = r32(body, at + 4).unwrap_or(0);
+    no_overlap(ranges)?;
+    let latency_ns = read_u32(body, status + 8).unwrap_or(0);
+    let rate = read_u32(body, at + 4).unwrap_or(0);
     Ok(Flow {
         id: f16(0),
         direction: Direction::Rx,
@@ -588,7 +598,7 @@ fn legacy_rx_record(body: &[u8], at: usize, end: usize) -> Result<Flow, Protocol
         port,
         channels,
         sample_rate: (rate != 0).then_some(rate),
-        encoding: r32(body, at + 8).and_then(|e| u8::try_from(e).ok()).filter(|e| *e != 0),
+        encoding: read_u32(body, at + 8).and_then(|e| u8::try_from(e).ok()).filter(|e| *e != 0),
         latency_us: (latency_ns != 0).then_some(latency_ns / 1000),
         peer: None,
     })
@@ -599,7 +609,7 @@ fn legacy_rx_record(body: &[u8], at: usize, end: usize) -> Result<Flow, Protocol
 fn parse_rx_flows_2809(bytes: &[u8]) -> Result<Page<Flow>, ProtocolError> {
     let env = expect(bytes, &[(super::PROTOCOL_ARC_2809, OPCODE_RX_FLOW_STATUS_2809), (super::PROTOCOL_ARC_280F, OPCODE_RX_FLOW_STATUS_2809)])?;
     let more = env.result_code == super::RESULT_MORE_PAGES;
-    let (max, count) = super::wire::records::modern_counts(bytes)?;
+    let (max, count) = modern_counts(bytes)?;
     if !(1..=32).contains(&max) || count > max || (count == 0 && more) {
         return Err(malformed("rx flow status count exceeds its capacity"));
     }
@@ -608,7 +618,7 @@ fn parse_rx_flows_2809(bytes: &[u8]) -> Result<Page<Flow>, ProtocolError> {
     } else {
         (92, 0x1626, 58, 76)
     };
-    let pointers = wire::pointer_table(bytes, 18, count)?;
+    let pointers = pointer_table(bytes, 18, count)?;
     let min = 18 + 2 * usize::from(count);
     let mut flows: Vec<Flow> = Vec::with_capacity(pointers.len());
     let mut ranges = Vec::with_capacity(pointers.len());
@@ -618,7 +628,7 @@ fn parse_rx_flows_2809(bytes: &[u8]) -> Result<Page<Flow>, ProtocolError> {
         if end > bytes.len() {
             return Err(ProtocolError::Truncated { needed: end, got: bytes.len() });
         }
-        let f16 = |o: usize| r16(bytes, at + o).unwrap_or(0); // in bounds: end checked
+        let f16 = |o: usize| read_u16(bytes, at + o).unwrap_or(0); // in bounds: end checked
         let id = f16(2);
         let media = f16(6);
         if f16(0) != kind || id == 0 || f16(8) == 0 || f16(mapping_off - 2) == 0 || !matches!(media, MEDIA_TYPE_AUDIO | MEDIA_TYPE_VIDEO) {
@@ -638,12 +648,12 @@ fn parse_rx_flows_2809(bytes: &[u8]) -> Result<Page<Flow>, ProtocolError> {
             return Err(malformed("rx flow mapping pointer out of range"));
         }
         let (sample_rate, encoding, latency_us) = if media == MEDIA_TYPE_AUDIO {
-            let rate = r32(bytes, format_at).unwrap_or(0);
-            let enc = r32(bytes, format_at + 4).unwrap_or(0);
+            let rate = read_u32(bytes, format_at).unwrap_or(0);
+            let enc = read_u32(bytes, format_at + 4).unwrap_or(0);
             if rate == 0 || enc == 0 {
                 return Err(malformed("audio flow without a format"));
             }
-            (Some(rate), u8::try_from(enc).ok(), r32(bytes, at + 24).map(|ns| ns / 1000))
+            (Some(rate), u8::try_from(enc).ok(), read_u32(bytes, at + 24).map(|ns| ns / 1000))
         } else {
             (None, None, None)
         };
@@ -662,7 +672,7 @@ fn parse_rx_flows_2809(bytes: &[u8]) -> Result<Page<Flow>, ProtocolError> {
             peer: None,
         });
     }
-    wire::no_overlap(ranges)?;
+    no_overlap(ranges)?;
     Ok(Page { items: flows, more })
 }
 
@@ -710,8 +720,7 @@ pub fn request_create_multicast_flow_2809(
     if record_words > 127 || 20 + record_len > MAX_MODERN_FLOW_PACKET {
         return Err(malformed("too many channels for one flow"));
     }
-    let mut body = Vec::with_capacity(12 + record_len);
-    body.extend_from_slice(&[0, 0]); // reserved word
+    let mut body = Vec::with_capacity(10 + record_len);
     body.extend_from_slice(&0u16.to_be_bytes());
     body.extend_from_slice(&options.to_be_bytes());
     body.extend_from_slice(&0u16.to_be_bytes());
@@ -734,7 +743,7 @@ pub fn request_create_multicast_flow_2809(
     }
     let five = 78 + 2 * n;
     r[five..five + 2].copy_from_slice(&[2, 0]); // frames per packet 0 = default
-    Ok(frame(super::PROTOCOL_ARC_2809, txn, OPCODE_CREATE_TX_FLOW_2809, &body))
+    Ok(build(super::PROTOCOL_ARC_2809, txn, OPCODE_CREATE_TX_FLOW_2809, &body))
 }
 
 /// Legacy multicast flow creation in a caller-chosen `slot` (1–32) on the
@@ -766,18 +775,16 @@ pub fn request_create_multicast_flow_legacy(protocol_id: u16, txn: u16, slot: u1
     body.extend_from_slice(&[0x00, 0x00, 0x0a, 0x00]);
     body.extend_from_slice(&[0; 14]);
     body.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]);
-    let mut with_reserved = vec![0, 0];
-    with_reserved.extend_from_slice(&body);
-    Ok(frame(protocol_id, txn, OPCODE_CREATE_TX_FLOW, &with_reserved))
+    Ok(build(protocol_id, txn, OPCODE_CREATE_TX_FLOW, &body))
 }
 
 /// Legacy delete of TX flow `flow_id` (0x2729 / 0x2202). Ids outside 1–32
 /// are sent as asked; the device refuses them.
 pub fn request_delete_flow(txn: u16, flow_id: u16) -> Request {
-    let mut body = [0u8; 8];
-    body[2..4].copy_from_slice(&1u16.to_be_bytes());
-    body[6..8].copy_from_slice(&flow_id.to_be_bytes());
-    frame(super::PROTOCOL_ARC_2729, txn, OPCODE_DELETE_TX_FLOW, &body)
+    let mut body = [0u8; 6];
+    body[0..2].copy_from_slice(&1u16.to_be_bytes());
+    body[4..6].copy_from_slice(&flow_id.to_be_bytes());
+    build(super::PROTOCOL_ARC_2729, txn, OPCODE_DELETE_TX_FLOW, &body)
 }
 
 /// Modern delete (0x2809 / 0x2602). Upstream verified the layout for flow
@@ -786,11 +793,11 @@ pub fn request_delete_flow_2809(txn: u16, flow_id: u16) -> Result<Request, Proto
     if flow_id != 2 {
         return Err(malformed("ARC 0x2809 delete is verified for flow 2 only"));
     }
-    let mut body = [0u8; 26];
-    body[8..10].copy_from_slice(&1u16.to_be_bytes());
-    body[10..12].copy_from_slice(&3u16.to_be_bytes());
-    body[14..16].copy_from_slice(&flow_id.to_be_bytes());
-    Ok(frame(super::PROTOCOL_ARC_2809, txn, OPCODE_DELETE_TX_FLOW_2809, &body))
+    let mut body = [0u8; 24];
+    body[6..8].copy_from_slice(&1u16.to_be_bytes());
+    body[8..10].copy_from_slice(&3u16.to_be_bytes());
+    body[12..14].copy_from_slice(&flow_id.to_be_bytes());
+    Ok(build(super::PROTOCOL_ARC_2809, txn, OPCODE_DELETE_TX_FLOW_2809, &body))
 }
 
 /// The device's answer to `request_create_multicast_flow`: the allocated
@@ -801,7 +808,7 @@ pub fn parse_create_multicast_flow(bytes: &[u8]) -> Result<Flow, ProtocolError> 
     if env.result_code != super::RESULT_SUCCESS {
         return Err(ProtocolError::Rejected { code: env.result_code });
     }
-    if r16(bytes, 16) != Some(0x0101) || r16(bytes, 18) != Some(32) {
+    if read_u16(bytes, 16) != Some(0x0101) || read_u16(bytes, 18) != Some(32) {
         return Err(malformed("flow allocation reply has no record at 32"));
     }
     let g = Segments::walk(bytes, 32)?;
@@ -818,8 +825,8 @@ pub fn parse_create_multicast_flow(bytes: &[u8]) -> Result<Flow, ProtocolError> 
         return Err(malformed("flow allocation names no usable channels"));
     }
     let format_at = usize::from(field(22)?);
-    let rate = r32(bytes, format_at).filter(|_| format_at + 8 <= 32).unwrap_or(0);
-    let enc = r32(bytes, format_at + 4).filter(|_| format_at + 8 <= 32).unwrap_or(0);
+    let rate = read_u32(bytes, format_at).filter(|_| format_at + 8 <= 32).unwrap_or(0);
+    let enc = read_u32(bytes, format_at + 4).filter(|_| format_at + 8 <= 32).unwrap_or(0);
     Ok(Flow {
         id,
         direction: Direction::Tx,
@@ -870,9 +877,7 @@ pub fn encode_tx_flows_body(flows: &[Flow]) -> Vec<u8> {
         }
         if let Some(a) = v4 {
             let descriptor = r.len();
-            r.extend_from_slice(&[8, 2]);
-            r.extend_from_slice(&f.port.unwrap_or(0).to_be_bytes());
-            r.extend_from_slice(&a.octets());
+            put_endpoint(&mut r, Some(a), f.port.unwrap_or(0));
             r[pointer_at..pointer_at + 2].copy_from_slice(&(descriptor as u16).to_be_bytes()); // relative for now
         }
         records.push(r);
@@ -880,7 +885,7 @@ pub fn encode_tx_flows_body(flows: &[Flow]) -> Vec<u8> {
     assemble_legacy_page(cap, records, |r, at, has_v4| {
         if has_v4 {
             let rel = usize::from(u16::from_be_bytes([r[16], r[17]]));
-            r[16..18].copy_from_slice(&((HEADER + at + rel) as u16).to_be_bytes());
+            r[16..18].copy_from_slice(&((HEADER_SIZE + at + rel) as u16).to_be_bytes());
         }
     }, flows.iter().map(|f| matches!(f.address, Some(IpAddr::V4(_)))).collect())
 }
@@ -893,7 +898,7 @@ fn assemble_legacy_page(cap: usize, mut records: Vec<Vec<u8>>, fix: impl Fn(&mut
     let mut table = Vec::with_capacity(cap);
     for (r, flag) in records.iter_mut().zip(flags) {
         fix(r, at, flag);
-        table.push((HEADER + at) as u16);
+        table.push((HEADER_SIZE + at) as u16);
         at += r.len();
     }
     table.resize(cap, 0);
@@ -933,17 +938,7 @@ pub fn encode_rx_flows_body(flows: &[Flow]) -> Vec<u8> {
         r.resize(table + 2 * (slots.len() + 2), 0);
         let mut targets = Vec::new();
         targets.push(r.len());
-        match v4 {
-            Some(a) => {
-                r.extend_from_slice(&[8, 2]);
-                r.extend_from_slice(&f.port.unwrap_or(0).to_be_bytes());
-                r.extend_from_slice(&a.octets());
-            }
-            None => {
-                r.extend_from_slice(&[4, 2]);
-                r.extend_from_slice(&f.port.unwrap_or(0).to_be_bytes());
-            }
-        }
+        put_endpoint(&mut r, v4, f.port.unwrap_or(0));
         for c in &slots {
             targets.push(r.len());
             let mut bitmap = vec![0u16; words];
@@ -976,9 +971,9 @@ pub fn encode_rx_flows_body(flows: &[Flow]) -> Vec<u8> {
     for (mut r, (table, k)) in records.into_iter().zip(meta) {
         for i in 0..k {
             let rel = usize::from(u16::from_be_bytes([r[table + 2 * i], r[table + 2 * i + 1]]));
-            r[table + 2 * i..table + 2 * i + 2].copy_from_slice(&((HEADER + at + rel) as u16).to_be_bytes());
+            r[table + 2 * i..table + 2 * i + 2].copy_from_slice(&((HEADER_SIZE + at + rel) as u16).to_be_bytes());
         }
-        table_ptrs.push((HEADER + at) as u16);
+        table_ptrs.push((HEADER_SIZE + at) as u16);
         at += r.len();
         fixed.push(r);
     }
@@ -995,32 +990,27 @@ pub fn encode_rx_flows_body(flows: &[Flow]) -> Vec<u8> {
 /// Whole legacy TX flow reply (0x2729 / 0x2200).
 pub fn encode_tx_flows_reply(txn: u16, flows: &[Flow], more: bool) -> Vec<u8> {
     let result = if more { super::RESULT_MORE_PAGES } else { super::RESULT_SUCCESS };
-    wire::reply(super::PROTOCOL_ARC_2729, txn, OPCODE_TX_FLOWS, result, &encode_tx_flows_body(flows))
+    encode_reply(super::PROTOCOL_ARC_2729, txn, OPCODE_TX_FLOWS, result, &encode_tx_flows_body(flows))
 }
 
 /// Whole legacy RX flow reply (0x2729 / 0x3200).
 pub fn encode_rx_flows_reply(txn: u16, flows: &[Flow], more: bool) -> Vec<u8> {
     let result = if more { super::RESULT_MORE_PAGES } else { super::RESULT_SUCCESS };
-    wire::reply(super::PROTOCOL_ARC_2729, txn, OPCODE_RX_FLOWS, result, &encode_rx_flows_body(flows))
+    encode_reply(super::PROTOCOL_ARC_2729, txn, OPCODE_RX_FLOWS, result, &encode_rx_flows_body(flows))
 }
 
 /// Decode a create request (legacy 0x2201 or modern 0x2601) into the
 /// channels it asks for — what a virtual device needs to allocate a flow.
 pub fn parse_create_multicast_flow_request(bytes: &[u8]) -> Result<Vec<u16>, ProtocolError> {
-    let (Some(protocol_id), Some(len), Some(opcode)) = (r16(bytes, 0), r16(bytes, 2), r16(bytes, 6)) else {
-        return Err(ProtocolError::Truncated { needed: 8, got: bytes.len() });
-    };
-    if usize::from(len) != bytes.len() {
-        return Err(ProtocolError::BadLength);
-    }
+    let (protocol_id, opcode) = request_ids(bytes)?;
     let (count_at, list_at) = match (protocol_id, opcode) {
         (super::PROTOCOL_ARC_2809, OPCODE_CREATE_TX_FLOW_2809) => (20 + 74, 20 + 76),
         (super::PROTOCOL_ARC_2729 | super::PROTOCOL_ARC_2801, OPCODE_CREATE_TX_FLOW) => (30, 32),
         _ => return Err(ProtocolError::Unexpected { protocol_id, opcode }),
     };
-    let count = usize::from(r16(bytes, count_at).ok_or(ProtocolError::Truncated { needed: count_at + 2, got: bytes.len() })?);
+    let count = usize::from(read_u16(bytes, count_at).ok_or(ProtocolError::Truncated { needed: count_at + 2, got: bytes.len() })?);
     let channels: Vec<u16> = (0..count)
-        .map(|i| r16(bytes, list_at + 2 * i).ok_or(ProtocolError::Truncated { needed: list_at + 2 * i + 2, got: bytes.len() }))
+        .map(|i| read_u16(bytes, list_at + 2 * i).ok_or(ProtocolError::Truncated { needed: list_at + 2 * i + 2, got: bytes.len() }))
         .collect::<Result<_, _>>()?;
     validate_channels(&channels)?;
     Ok(channels)
@@ -1029,12 +1019,8 @@ pub fn parse_create_multicast_flow_request(bytes: &[u8]) -> Result<Vec<u16>, Pro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::wire::test_support::hex;
     use crate::protocol::{PROTOCOL_ARC_2729, PROTOCOL_ARC_2801, PROTOCOL_ARC_2809, PROTOCOL_ARC_280F};
-
-    fn hex(s: &str) -> Vec<u8> {
-        let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
-    }
 
     /// Captured legacy RX flow page (shipping controller, 4 flows).
     const RX_FLOWS: &str = "2729017c033a320000011004002c008000d40128000000000000000000000000000000000000000000000000000100010000bb80000000180001000200080068\
@@ -1111,7 +1097,7 @@ mod tests {
         multi[20..22].copy_from_slice(&1u16.to_be_bytes());
         multi[22..24].copy_from_slice(&2u16.to_be_bytes());
         body.extend_from_slice(&multi);
-        wire::reply(PROTOCOL_ARC_2729, 0, OPCODE_TX_FLOWS, 1, &body)
+        encode_reply(PROTOCOL_ARC_2729, 0, OPCODE_TX_FLOWS, 1, &body)
     }
 
     #[test]

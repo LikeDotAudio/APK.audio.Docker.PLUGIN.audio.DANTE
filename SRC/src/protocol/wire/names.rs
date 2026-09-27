@@ -36,6 +36,14 @@ pub fn validate_channel_name(name: &str) -> Result<(), ProtocolError> {
     validate_name(name, "channel name", &[':', '_'])
 }
 
+/// A TX channel as referenced in a subscription: 1–31 printable ASCII
+/// (firmware labels like `Output 01` carry spaces). Looser than
+/// [`validate_channel_name`] on purpose: it names someone else's channel.
+pub fn validate_channel_reference(name: &str) -> Result<(), ProtocolError> {
+    let ok = !name.is_empty() && name.len() <= NAME_MAX_LENGTH && name.bytes().all(|b| b.is_ascii_graphic() || b == b' ');
+    if ok { Ok(()) } else { Err(malformed(format!("invalid Dante channel name {name:?}"))) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -33,8 +33,8 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
-use super::subscription::wire::{self, cstr_at, expect, frame, r16, r32};
-use super::subscription::{is_modern, malformed};
+use super::wire::{self, cstr_at, expect, frame, r16, r32};
+use super::wire::{envelope::is_modern, errors::malformed};
 use super::{Page, ProtocolError, Request};
 use crate::model::{Direction, Flow};
 
@@ -355,7 +355,7 @@ fn parse_tx_flows_2809(bytes: &[u8]) -> Result<Page<Flow>, ProtocolError> {
     if env.body.len() < 12 {
         return Err(ProtocolError::Truncated { needed: HEADER + 12, got: bytes.len() });
     }
-    let (max, count) = super::subscription::modern_counts(bytes)?;
+    let (max, count) = super::wire::records::modern_counts(bytes)?;
     if !(1..=32).contains(&max) || count > max {
         return Err(malformed("flow status count exceeds its capacity"));
     }
@@ -599,7 +599,7 @@ fn legacy_rx_record(body: &[u8], at: usize, end: usize) -> Result<Flow, Protocol
 fn parse_rx_flows_2809(bytes: &[u8]) -> Result<Page<Flow>, ProtocolError> {
     let env = expect(bytes, &[(super::PROTOCOL_ARC_2809, OPCODE_RX_FLOW_STATUS_2809), (super::PROTOCOL_ARC_280F, OPCODE_RX_FLOW_STATUS_2809)])?;
     let more = env.result_code == super::RESULT_MORE_PAGES;
-    let (max, count) = super::subscription::modern_counts(bytes)?;
+    let (max, count) = super::wire::records::modern_counts(bytes)?;
     if !(1..=32).contains(&max) || count > max || (count == 0 && more) {
         return Err(malformed("rx flow status count exceeds its capacity"));
     }

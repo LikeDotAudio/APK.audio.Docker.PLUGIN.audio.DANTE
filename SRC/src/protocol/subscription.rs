@@ -33,15 +33,17 @@
 //! subscription_status.rs}` and `netaudio/dante/subscription_status.py`.
 //! Test vectors are that project's captured device bytes.
 
+use super::bytes::{read_u16, read_u32};
+use super::wire::envelope::{HEADER_SIZE, build, encode_reply, envelope, expect, is_arc_protocol, is_modern, request_ids};
+use super::wire::errors::malformed;
+use super::wire::format::{CHANNEL_FORMAT_SIZE, encode_channel_format};
+use super::wire::names::{validate_channel_reference, validate_device_name};
+use super::wire::paging::{channel_query_body, page_start};
+pub use super::wire::records::MEDIA_TYPE_AUDIO;
+use super::wire::records::{QUERY_TRAILER_2809, modern_counts, no_overlap, pointer_table};
+use super::wire::strings::{cstr_at, optional_cstr_at, push_cstr};
 use super::{Page, ProtocolError, Request};
 use crate::model::{Channel, Subscription, SubscriptionStatus};
-use wire::{cstr_at, expect, frame, optional_cstr_at, r16, r32};
-
-// Shim (PLAN-3339.01): the shared helpers now live in `protocol::wire`;
-// `flows.rs` still names them through this module. PLAN-3342.01 deletes it.
-pub(super) use super::wire;
-pub(super) use super::wire::{envelope::is_modern, errors::malformed, records::modern_counts};
-use super::wire::{envelope::request_ids, strings::push_cstr};
 
 // ── Opcodes ────────────────────────────────────────────────────────────────
 pub const OPCODE_RX_CHANNELS: u16 = 0x3000;
@@ -52,14 +54,8 @@ pub const OPCODE_SUBSCRIPTION_2809: u16 = 0x3410;
 
 /// Legacy RX pages carry at most 16 channels.
 pub const RX_CHANNELS_PER_PAGE: u16 = 16;
-/// Modern media type for audio (3); video is 4.
-pub const MEDIA_TYPE_AUDIO: u16 = 3;
 
 const LEGACY_RX_RECORD_SIZE: usize = 20;
-const HEADER: usize = 10; // protocol, length, transaction, opcode, result
-const CHANNEL_FORMAT_SIZE: usize = 16;
-/// The 6 trailing bytes Dante Controller puts on every 2.8.9 status query.
-const QUERY_TRAILER_2809: [u8; 6] = [0x83, 0x02, 0x83, 0x06, 0x03, 0x10];
 /// Receiver health word that accompanies a working subscription.
 const RECEIVER_HEALTHY: u16 = 0x0101;
 
@@ -234,16 +230,8 @@ pub struct RxEntry {
 /// Legacy RX channel page `page` (0-based; 16 channels a page, channel
 /// `page*16+1` first). Protocol 0x27FF, opcode 0x3000.
 pub fn request_rx_channels(txn: u16, page: u16) -> Request {
-    let start = page.saturating_mul(RX_CHANNELS_PER_PAGE).saturating_add(1);
-    frame(super::PROTOCOL_ARC, txn, OPCODE_RX_CHANNELS, &channel_query_body(start))
-}
-
-/// `00 00 00 01 <start> 00 00` — upstream `channel_query_payload`.
-fn channel_query_body(start: u16) -> [u8; 8] {
-    let mut body = [0u8; 8];
-    body[3] = 0x01;
-    body[4..6].copy_from_slice(&start.to_be_bytes());
-    body
+    // `00 01 <start> 00 00` after the header — upstream `channel_query_payload`.
+    build(super::PROTOCOL_ARC, txn, OPCODE_RX_CHANNELS, &channel_query_body(page_start(page, RX_CHANNELS_PER_PAGE), 0))
 }
 
 /// Parse a legacy RX channel page (opcode 0x3000 on 0x27FF/0x2729/0x2809).
@@ -265,7 +253,7 @@ pub fn parse_rx_channels(bytes: &[u8], rx_device: &str) -> Result<Page<RxEntry>,
     let body = env.body;
     let (max, count) = match body {
         [m, c, ..] => (usize::from(*m), usize::from(*c)),
-        _ => return Err(ProtocolError::Truncated { needed: HEADER + 2, got: bytes.len() }),
+        _ => return Err(ProtocolError::Truncated { needed: HEADER_SIZE + 2, got: bytes.len() }),
     };
     if max > usize::from(RX_CHANNELS_PER_PAGE) || count > max {
         return Err(malformed("rx page count exceeds its capacity"));
@@ -282,7 +270,7 @@ pub fn parse_rx_channels(bytes: &[u8], rx_device: &str) -> Result<Page<RxEntry>,
     if more && count != usize::from(RX_CHANNELS_PER_PAGE) {
         return Err(malformed("short rx page claims more pages"));
     }
-    let records_end = HEADER + 2 + count * LEGACY_RX_RECORD_SIZE;
+    let records_end = HEADER_SIZE + 2 + count * LEGACY_RX_RECORD_SIZE;
     if bytes.len() < records_end {
         return Err(ProtocolError::Truncated { needed: records_end, got: bytes.len() });
     }
@@ -290,8 +278,8 @@ pub fn parse_rx_channels(bytes: &[u8], rx_device: &str) -> Result<Page<RxEntry>,
     let mut items = Vec::with_capacity(count);
     let mut expected: Option<u16> = None;
     for index in 0..count {
-        let at = HEADER + 2 + index * LEGACY_RX_RECORD_SIZE;
-        let field = |off: usize| r16(bytes, at + off).ok_or(ProtocolError::Truncated { needed: at + off + 2, got: bytes.len() });
+        let at = HEADER_SIZE + 2 + index * LEGACY_RX_RECORD_SIZE;
+        let field = |off: usize| read_u16(bytes, at + off).ok_or(ProtocolError::Truncated { needed: at + off + 2, got: bytes.len() });
         let number = field(0)?;
         if number == 0 || expected.is_some_and(|e| e != number) {
             return Err(malformed("rx channel numbers are not consecutive"));
@@ -334,8 +322,8 @@ fn channel_format(bytes: &[u8], ptr: u16, min: usize) -> Option<(u32, Option<u8>
     if at < min || at + CHANNEL_FORMAT_SIZE > bytes.len() {
         return None;
     }
-    let rate = r32(bytes, at)?;
-    let encoding = r16(bytes, at + 6).and_then(|e| u8::try_from(e).ok()).filter(|e| *e != 0);
+    let rate = read_u32(bytes, at)?;
+    let encoding = read_u16(bytes, at + 6).and_then(|e| u8::try_from(e).ok()).filter(|e| *e != 0);
     (rate != 0).then_some((rate, encoding))
 }
 
@@ -364,15 +352,15 @@ pub(super) fn status_query(protocol_id: u16, txn: u16, opcode: u16, selector: u1
     if start == 0 {
         return Err(malformed("status queries start at 1"));
     }
-    let mut body = [0u8; 26];
-    // body[0..2] reserved word, then upstream's 24-byte query block.
-    body[8..10].copy_from_slice(&1u16.to_be_bytes());
-    body[10..12].copy_from_slice(&selector.to_be_bytes());
-    body[12..14].copy_from_slice(&start.to_be_bytes());
+    // Upstream's 24-byte query block (the reserved word is the header's).
+    let mut body = [0u8; 24];
+    body[6..8].copy_from_slice(&1u16.to_be_bytes());
+    body[8..10].copy_from_slice(&selector.to_be_bytes());
+    body[10..12].copy_from_slice(&start.to_be_bytes());
     if protocol_id == super::PROTOCOL_ARC_2809 {
-        body[20..26].copy_from_slice(&QUERY_TRAILER_2809);
+        body[18..24].copy_from_slice(&QUERY_TRAILER_2809);
     }
-    Ok(frame(protocol_id, txn, opcode, &body))
+    Ok(build(protocol_id, txn, opcode, &body))
 }
 
 /// Parse a modern receiver channel status page (0x3400 on 0x2809/0x280F).
@@ -390,13 +378,13 @@ pub fn parse_rx_channel_status_2809(bytes: &[u8], rx_device: &str) -> Result<Pag
     if capacity == 0 || count > capacity {
         return Err(malformed("status page count exceeds its capacity"));
     }
-    let pointers = wire::pointer_table(bytes, 18, count)?;
+    let pointers = pointer_table(bytes, 18, count)?;
     let table_end = 18 + 2 * usize::from(count);
     let mut ranges = Vec::with_capacity(pointers.len());
     let mut items: Vec<RxEntry> = Vec::with_capacity(pointers.len());
     for ptr in pointers {
         let at = usize::from(ptr);
-        let kind = r16(bytes, at).ok_or(ProtocolError::Truncated { needed: at + 2, got: bytes.len() })?;
+        let kind = read_u16(bytes, at).ok_or(ProtocolError::Truncated { needed: at + 2, got: bytes.len() })?;
         // (size, source channel, source device, sub status, rx health)
         let (size, src_ch, src_dev, sub, health) = match kind {
             0x141C => (56, 44, 46, 48, 50),
@@ -408,7 +396,7 @@ pub fn parse_rx_channel_status_2809(bytes: &[u8], rx_device: &str) -> Result<Pag
         if end > bytes.len() {
             return Err(ProtocolError::Truncated { needed: end, got: bytes.len() });
         }
-        let field = |off: usize| r16(bytes, at + off).unwrap_or(0); // in bounds: end checked
+        let field = |off: usize| read_u16(bytes, at + off).unwrap_or(0); // in bounds: end checked
         let number = field(2);
         let media = field(6);
         if number == 0 || field(8) == 0 || !matches!(media, 3..=5) {
@@ -420,8 +408,8 @@ pub fn parse_rx_channel_status_2809(bytes: &[u8], rx_device: &str) -> Result<Pag
             return Err(malformed("receiver channel format pointer out of range"));
         }
         let (sample_rate, encoding) = if media == MEDIA_TYPE_AUDIO {
-            let rate = r32(bytes, format_ptr).unwrap_or(0);
-            let enc = r16(bytes, format_ptr + 6).unwrap_or(0);
+            let rate = read_u32(bytes, format_ptr).unwrap_or(0);
+            let enc = read_u16(bytes, format_ptr + 6).unwrap_or(0);
             if rate == 0 || enc == 0 {
                 return Err(malformed("audio channel without a format"));
             }
@@ -450,28 +438,11 @@ pub fn parse_rx_channel_status_2809(bytes: &[u8], rx_device: &str) -> Result<Pag
             tx_device,
         });
     }
-    wire::no_overlap(ranges)?;
+    no_overlap(ranges)?;
     Ok(Page { items, more })
 }
 
 // ── Routing ────────────────────────────────────────────────────────────────
-
-/// Dante device names: 1–31 of `[A-Za-z0-9-]`, not starting/ending with `-`.
-fn validate_device_name(name: &str) -> Result<(), ProtocolError> {
-    let ok = !name.is_empty()
-        && name.len() <= 31
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        && !name.starts_with('-')
-        && !name.ends_with('-');
-    if ok { Ok(()) } else { Err(malformed(format!("invalid Dante device name {name:?}"))) }
-}
-
-/// A TX channel as referenced in a subscription: 1–31 printable ASCII
-/// (firmware labels like `Output 01` carry spaces).
-fn validate_channel_reference(name: &str) -> Result<(), ProtocolError> {
-    let ok = !name.is_empty() && name.len() <= 31 && name.bytes().all(|b| b.is_ascii_graphic() || b == b' ');
-    if ok { Ok(()) } else { Err(malformed(format!("invalid Dante channel name {name:?}"))) }
-}
 
 /// Legacy subscribe (0x27FF / 0x3010): route `tx_channel@tx_device` into
 /// `rx_channel`. The legacy record holds the rx channel in ONE byte, so
@@ -484,23 +455,24 @@ pub fn request_subscribe(txn: u16, rx_channel: u16, tx_channel: &str, tx_device:
     if tx_device != "." {
         validate_device_name(tx_device)?;
     }
-    const STRINGS_AT: u16 = 52; // 8-byte request header + 44-byte aligned record block
+    const STRINGS_AT: u16 = 52; // 10-byte header + 42-byte aligned record block
     let device_at = STRINGS_AT + tx_channel.len() as u16 + 1; // ≤ 31 bytes: no overflow
-    let mut body = vec![0x00, 0x00, 0x02, 0x01, 0x00, rx];
+    let mut body = vec![0x02, 0x01, 0x00, rx];
     body.extend_from_slice(&STRINGS_AT.to_be_bytes());
     body.extend_from_slice(&device_at.to_be_bytes());
-    body.resize(usize::from(STRINGS_AT) - 8, 0);
+    body.resize(usize::from(STRINGS_AT) - HEADER_SIZE, 0);
     push_cstr(&mut body, tx_channel);
     push_cstr(&mut body, tx_device);
-    Ok(frame(super::PROTOCOL_ARC, txn, OPCODE_SUBSCRIPTION_ADD, &body))
+    Ok(build(super::PROTOCOL_ARC, txn, OPCODE_SUBSCRIPTION_ADD, &body))
 }
 
-/// Legacy unsubscribe (0x27FF / 0x3014): `count u32, channel u32…`.
+/// Legacy unsubscribe (0x27FF / 0x3014): `count u32, channel u32…` after the
+/// 8-byte request head — the count's zero high word is the header's result slot.
 pub fn request_unsubscribe(txn: u16, rx_channel: u16) -> Request {
-    let mut body = Vec::with_capacity(8);
-    body.extend_from_slice(&1u32.to_be_bytes());
+    let mut body = Vec::with_capacity(6);
+    body.extend_from_slice(&1u16.to_be_bytes());
     body.extend_from_slice(&u32::from(rx_channel).to_be_bytes());
-    frame(super::PROTOCOL_ARC, txn, OPCODE_SUBSCRIPTION_REMOVE, &body)
+    build(super::PROTOCOL_ARC, txn, OPCODE_SUBSCRIPTION_REMOVE, &body)
 }
 
 /// One record of a modern subscription page.
@@ -563,7 +535,7 @@ pub fn request_subscription_page_2809(
         seen.push(rx);
         encoded.push((rx, ch_ptr, dev_ptr));
     }
-    let mut body = vec![0u8; 8];
+    let mut body = vec![0u8; 6];
     body.extend_from_slice(&0x0800u16.to_be_bytes());
     body.push(page_capacity);
     body.push(records.len() as u8); // ≤ 32, checked above
@@ -573,12 +545,12 @@ pub fn request_subscription_page_2809(
         body.extend_from_slice(&c.to_be_bytes());
         body.extend_from_slice(&d.to_be_bytes());
     }
-    body.resize(strings_at - 8, 0);
+    body.resize(strings_at - HEADER_SIZE, 0);
     body.extend_from_slice(&heap);
-    if body.len() + 8 > usize::from(u16::MAX) {
+    if body.len() + HEADER_SIZE > usize::from(u16::MAX) {
         return Err(malformed("subscription page too large"));
     }
-    Ok(frame(protocol_id, txn, OPCODE_SUBSCRIPTION_2809, &body))
+    Ok(build(protocol_id, txn, OPCODE_SUBSCRIPTION_2809, &body))
 }
 
 /// Modern single subscribe — one `Set` record on a page of `page_capacity`.
@@ -603,8 +575,8 @@ pub fn request_unsubscribe_2809(protocol_id: u16, txn: u16, page_capacity: u8, r
 /// delete)? Any ARC protocol id; success or more-pages is `Ok`, any other
 /// result code is `Rejected { code }`.
 pub fn parse_ack(bytes: &[u8]) -> Result<(), ProtocolError> {
-    let env = wire::envelope(bytes)?;
-    if !wire::is_arc(env.protocol_id) {
+    let env = envelope(bytes)?;
+    if !is_arc_protocol(env.protocol_id) {
         return Err(ProtocolError::Unexpected { protocol_id: env.protocol_id, opcode: env.opcode });
     }
     match env.result_code {
@@ -646,9 +618,9 @@ pub fn parse_subscribe_request(bytes: &[u8]) -> Result<Vec<(u16, String, String)
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let at = 12 + i * 6;
-        let rx = r16(bytes, at).ok_or(ProtocolError::Truncated { needed: at + 6, got: bytes.len() })?;
-        let c = r16(bytes, at + 2).unwrap_or(0);
-        let d = r16(bytes, at + 4).ok_or(ProtocolError::Truncated { needed: at + 6, got: bytes.len() })?;
+        let rx = read_u16(bytes, at).ok_or(ProtocolError::Truncated { needed: at + 6, got: bytes.len() })?;
+        let c = read_u16(bytes, at + 2).unwrap_or(0);
+        let d = read_u16(bytes, at + 4).ok_or(ProtocolError::Truncated { needed: at + 6, got: bytes.len() })?;
         let min = 12 + count * 6;
         out.push((rx, cstr_at(bytes, c, min)?, cstr_at(bytes, d, min)?));
     }
@@ -661,13 +633,13 @@ pub fn parse_unsubscribe_request(bytes: &[u8]) -> Result<Vec<u16>, ProtocolError
     if opcode != OPCODE_SUBSCRIPTION_REMOVE {
         return Err(ProtocolError::Unexpected { protocol_id, opcode });
     }
-    let count = r32(bytes, 8).ok_or(ProtocolError::Truncated { needed: 12, got: bytes.len() })? as usize;
+    let count = read_u32(bytes, 8).ok_or(ProtocolError::Truncated { needed: 12, got: bytes.len() })? as usize;
     if 12 + count.saturating_mul(4) != bytes.len() {
         return Err(ProtocolError::BadLength);
     }
     (0..count)
         .map(|i| {
-            let c = r32(bytes, 12 + i * 4).unwrap_or(0);
+            let c = read_u32(bytes, 12 + i * 4).unwrap_or(0);
             u16::try_from(c).ok().filter(|c| *c != 0).ok_or_else(|| malformed("rx channel out of range"))
         })
         .collect()
@@ -678,8 +650,8 @@ pub fn parse_unsubscribe_request(bytes: &[u8]) -> Result<Vec<u16>, ProtocolError
 /// has no readable header.
 pub fn encode_ack(request: &[u8], result_code: u16) -> Option<Vec<u8>> {
     let (protocol_id, opcode) = request_ids(request).ok()?;
-    let txn = r16(request, 4)?;
-    Some(wire::reply(protocol_id, txn, opcode, result_code, &[]))
+    let txn = read_u16(request, 4)?;
+    Some(encode_reply(protocol_id, txn, opcode, result_code, &[]))
 }
 
 /// The BODY (everything after the 10-byte reply header) of a legacy RX
@@ -693,16 +665,9 @@ pub fn encode_rx_channels_body(entries: &[RxEntry], sample_rate: u32, encoding: 
     let n = entries.len();
     let mut records: Vec<u8> = Vec::with_capacity(n * LEGACY_RX_RECORD_SIZE);
     let mut heap: Vec<u8> = Vec::new();
-    let heap_at = HEADER + 2 + n * LEGACY_RX_RECORD_SIZE;
+    let heap_at = HEADER_SIZE + 2 + n * LEGACY_RX_RECORD_SIZE;
     let format_at = heap_at as u16;
-    let bitmap: u16 = match encoding {
-        16 => 0x0002,
-        32 => 0x0008,
-        _ => 0x0004,
-    };
-    heap.extend_from_slice(&sample_rate.to_be_bytes());
-    heap.extend_from_slice(&[0x01, 0x01, 0x00, encoding, 0x04, 0x00, 0x00, encoding, 0x00, encoding]);
-    heap.extend_from_slice(&bitmap.to_be_bytes());
+    heap.extend_from_slice(&encode_channel_format(sample_rate, u16::from(encoding)));
     let put = |heap: &mut Vec<u8>, s: &str| -> u16 {
         let p = (heap_at + heap.len()).min(usize::from(u16::MAX)) as u16;
         push_cstr(heap, s);
@@ -734,18 +699,14 @@ pub fn encode_rx_channels_body(entries: &[RxEntry], sample_rate: u32, encoding: 
 /// A whole legacy RX channel page reply (protocol 0x27FF, opcode 0x3000).
 pub fn encode_rx_channels_reply(txn: u16, entries: &[RxEntry], more: bool, sample_rate: u32, encoding: u8) -> Vec<u8> {
     let result = if more { super::RESULT_MORE_PAGES } else { super::RESULT_SUCCESS };
-    wire::reply(super::PROTOCOL_ARC, txn, OPCODE_RX_CHANNELS, result, &encode_rx_channels_body(entries, sample_rate, encoding))
+    encode_reply(super::PROTOCOL_ARC, txn, OPCODE_RX_CHANNELS, result, &encode_rx_channels_body(entries, sample_rate, encoding))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::wire::test_support::hex;
     use crate::protocol::{PROTOCOL_ARC_2809, PROTOCOL_ARC_280F};
-
-    pub(crate) fn hex(s: &str) -> Vec<u8> {
-        let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
-    }
 
     // Captured: avio-bt-1 legacy RX page (one channel, subscribed but the
     // transmitter is absent -> status 1 with receiver health 0 = UNRESOLVED).

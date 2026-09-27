@@ -26,10 +26,10 @@ pub(crate) mod strings;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-// The names `subscription.rs` and `flows.rs` reach through `wire::` today.
-// TEMPORARY: `frame`, `reply`, `r16`, `r32` go when PLAN-3341.01 and
-// PLAN-3342.01 move their callers to `build` / `encode_reply` / `bytes`.
+// The names `flows.rs` reaches through `wire::` today.
+// TEMPORARY: `frame`, `reply`, `r16`, `r32` go when PLAN-3341.01
+// moves its callers to `build` / `encode_reply` / `bytes`.
 pub(crate) use super::bytes::{read_u16 as r16, read_u32 as r32};
-pub(crate) use envelope::{envelope, expect, frame8 as frame, is_arc_protocol as is_arc, reply};
+pub(crate) use envelope::{envelope, expect, frame8 as frame, reply};
 pub(crate) use records::{no_overlap, pointer_table};
-pub(crate) use strings::{cstr_at, optional_cstr_at};
+pub(crate) use strings::cstr_at;

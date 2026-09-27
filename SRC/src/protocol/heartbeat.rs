@@ -44,6 +44,7 @@
 //! Every test below uses bytes captured from real devices by that project.
 
 use super::ProtocolError;
+use super::bytes::{read_u16, read_u32};
 use crate::model::{ClockStatus, Direction};
 use std::collections::BTreeMap;
 
@@ -58,16 +59,6 @@ pub const RECORD_LATE_PACKETS: u16 = 0x8004;
 
 /// Conmon message type of the interface-statistics status.
 pub const CONMON_INTERFACE_STATISTICS: u16 = 0x0040;
-
-// ── tiny local readers (independent of sibling-module build state) ────────
-fn be16(d: &[u8], off: usize) -> Option<u16> {
-    let b = d.get(off..off.checked_add(2)?)?;
-    Some(u16::from_be_bytes([b[0], b[1]]))
-}
-fn be32(d: &[u8], off: usize) -> Option<u32> {
-    let b = d.get(off..off.checked_add(4)?)?;
-    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-}
 
 // ── values ────────────────────────────────────────────────────────────────
 
@@ -184,24 +175,24 @@ pub fn records(data: &[u8]) -> Result<Vec<Record<'_>>, ProtocolError> {
     if data.len() < HEARTBEAT_HEADER_SIZE {
         return Err(ProtocolError::Truncated { needed: HEARTBEAT_HEADER_SIZE, got: data.len() });
     }
-    let protocol = be16(data, 0).unwrap_or(0);
+    let protocol = read_u16(data, 0).unwrap_or(0);
     if protocol != HEARTBEAT_PROTOCOL {
         return Err(ProtocolError::Unexpected { protocol_id: protocol, opcode: 0 });
     }
-    if be16(data, 2).map(usize::from) != Some(data.len()) {
+    if read_u16(data, 2).map(usize::from) != Some(data.len()) {
         return Err(ProtocolError::BadLength);
     }
     let mut out = Vec::new();
     let mut off = HEARTBEAT_HEADER_SIZE;
     while off < data.len() {
-        let len = usize::from(be16(data, off).ok_or(ProtocolError::Truncated { needed: off + 2, got: data.len() })?);
+        let len = usize::from(read_u16(data, off).ok_or(ProtocolError::Truncated { needed: off + 2, got: data.len() })?);
         if len < 4 || len % 4 != 0 {
             return Err(ProtocolError::Malformed(format!("heartbeat record length {len} at {off}")));
         }
         let bytes = data
             .get(off..off + len)
             .ok_or(ProtocolError::Truncated { needed: off + len, got: data.len() })?;
-        out.push(Record { record_type: be16(bytes, 2).unwrap_or(0), bytes });
+        out.push(Record { record_type: read_u16(bytes, 2).unwrap_or(0), bytes });
         off += len;
     }
     Ok(out)
@@ -236,7 +227,7 @@ fn hex_id(e: &[u8; 8]) -> String {
 
 /// `length | type | ext_len=4 | payload_len` with `8 + ext + payload == len`.
 fn standard_geometry(r: &[u8]) -> bool {
-    let (Some(len), Some(ext), Some(payload)) = (be16(r, 0), be16(r, 4), be16(r, 6)) else {
+    let (Some(len), Some(ext), Some(payload)) = (read_u16(r, 0), read_u16(r, 4), read_u16(r, 6)) else {
         return false;
     };
     usize::from(len) == r.len()
@@ -249,10 +240,10 @@ fn standard_geometry(r: &[u8]) -> bool {
 // ── per-record decoders (None = drop this record whole) ───────────────────
 
 fn clock_offset(r: &[u8]) -> Option<i32> {
-    if r.len() < 0x10 || !standard_geometry(r) || be16(r, 6)? < 4 {
+    if r.len() < 0x10 || !standard_geometry(r) || read_u16(r, 6)? < 4 {
         return None;
     }
-    Some(be32(r, 12)? as i32)
+    Some(read_u32(r, 12)? as i32)
 }
 
 fn interface_traffic(r: &[u8]) -> Option<Vec<InterfaceTraffic>> {
@@ -260,12 +251,12 @@ fn interface_traffic(r: &[u8]) -> Option<Vec<InterfaceTraffic>> {
     if r.len() < HEADER {
         return None;
     }
-    let count = be16(r, 16)?;
-    let width = be16(r, 18)?;
-    if usize::from(be16(r, 0)?) != r.len()
+    let count = read_u16(r, 16)?;
+    let width = read_u16(r, 18)?;
+    if usize::from(read_u16(r, 0)?) != r.len()
         || !r.len().is_multiple_of(4)
-        || be16(r, 4)? != 4
-        || be16(r, 6)? != 4
+        || read_u16(r, 4)? != 4
+        || read_u16(r, 6)? != 4
         || width != 16
         || HEADER + usize::from(count) * 16 != r.len()
     {
@@ -276,10 +267,10 @@ fn interface_traffic(r: &[u8]) -> Option<Vec<InterfaceTraffic>> {
             let at = HEADER + usize::from(i) * 16;
             Some(InterfaceTraffic {
                 index: i,
-                tx_bits_per_second: u64::from(be32(r, at)?) * 8,
-                rx_bits_per_second: u64::from(be32(r, at + 4)?) * 8,
-                tx_errors: be32(r, at + 8)?,
-                rx_errors: be32(r, at + 12)?,
+                tx_bits_per_second: u64::from(read_u32(r, at)?) * 8,
+                rx_bits_per_second: u64::from(read_u32(r, at + 4)?) * 8,
+                tx_errors: read_u32(r, at + 8)?,
+                rx_errors: read_u32(r, at + 12)?,
                 speed_mbps: None,
             })
         })
@@ -288,15 +279,15 @@ fn interface_traffic(r: &[u8]) -> Option<Vec<InterfaceTraffic>> {
 
 fn signal_presence(r: &[u8]) -> Option<Vec<(Direction, u16, u8)>> {
     const FIXED: usize = 0x18;
-    if r.len() < FIXED || !standard_geometry(r) || be16(r, 10)? != 0 || be16(r, 22)? != 0 {
+    if r.len() < FIXED || !standard_geometry(r) || read_u16(r, 10)? != 0 || read_u16(r, 22)? != 0 {
         return None;
     }
-    let (tx_n, tx_first, rx_n, rx_first) = (be16(r, 12)?, be16(r, 14)?, be16(r, 16)?, be16(r, 18)?);
+    let (tx_n, tx_first, rx_n, rx_first) = (read_u16(r, 12)?, read_u16(r, 14)?, read_u16(r, 16)?, read_u16(r, 18)?);
     let fits = |first: u16, n: u16| u32::from(first) + u32::from(n) <= u32::from(u16::MAX);
     if !fits(tx_first, tx_n) || !fits(rx_first, rx_n) {
         return None;
     }
-    let start = usize::from(be16(r, 20)?);
+    let start = usize::from(read_u16(r, 20)?);
     if start < FIXED || start > r.len() {
         return None;
     }
@@ -321,7 +312,7 @@ fn flow_vector(r: &[u8], min_len: usize, vector_at: u16) -> Option<(u16, u16)> {
     if r.len() < min_len || !standard_geometry(r) {
         return None;
     }
-    let (count, first, off) = (be16(r, 12)?, be16(r, 14)?, be16(r, 16)?);
+    let (count, first, off) = (read_u16(r, 12)?, read_u16(r, 14)?, read_u16(r, 16)?);
     if off != vector_at
         || count == 0
         || usize::from(off) + usize::from(count) * 4 != r.len()
@@ -334,12 +325,12 @@ fn flow_vector(r: &[u8], min_len: usize, vector_at: u16) -> Option<(u16, u16)> {
 
 fn flow_latency(r: &[u8]) -> Option<(u32, Vec<(u16, u32)>)> {
     let (count, first) = flow_vector(r, 24, 24)?;
-    let rate = be32(r, 20)?;
+    let rate = read_u32(r, 20)?;
     if rate == 0 {
         return None;
     }
     let entries = (0..count)
-        .map(|i| Some((first.checked_add(i)?, be32(r, 24 + usize::from(i) * 4)?)))
+        .map(|i| Some((first.checked_add(i)?, read_u32(r, 24 + usize::from(i) * 4)?)))
         .collect::<Option<Vec<_>>>()?;
     Some((rate, entries))
 }
@@ -347,7 +338,7 @@ fn flow_latency(r: &[u8]) -> Option<(u32, Vec<(u16, u32)>)> {
 fn late_packets(r: &[u8]) -> Option<Vec<(u16, u32)>> {
     let (count, first) = flow_vector(r, 20, 20)?;
     (0..count)
-        .map(|i| Some((first.checked_add(i)?, be32(r, 20 + usize::from(i) * 4)?)))
+        .map(|i| Some((first.checked_add(i)?, read_u32(r, 20 + usize::from(i) * 4)?)))
         .collect()
 }
 
@@ -359,7 +350,7 @@ pub fn parse_heartbeat(data: &[u8]) -> Result<Heartbeat, ProtocolError> {
     let recs = records(data)?;
     let eui = eui_of(data);
     let mut hb = Heartbeat {
-        sequence: be16(data, 4).unwrap_or(0),
+        sequence: read_u16(data, 4).unwrap_or(0),
         device_id: eui.as_ref().map(hex_id),
         mac: eui.as_ref().and_then(mac_from_eui64),
         ..Heartbeat::default()
@@ -432,16 +423,16 @@ pub fn parse_interface_statistics(data: &[u8]) -> Result<Vec<InterfaceTraffic>, 
     if data.len() < 28 {
         return Err(ProtocolError::Truncated { needed: 28, got: data.len() });
     }
-    let protocol = be16(data, 0).unwrap_or(0);
-    let msg = be16(data, 26).unwrap_or(0);
+    let protocol = read_u16(data, 0).unwrap_or(0);
+    let msg = read_u16(data, 26).unwrap_or(0);
     if protocol != 0xFFFF || data.get(16..24) != Some(b"Audinate".as_slice()) || msg != CONMON_INTERFACE_STATISTICS {
         return Err(ProtocolError::Unexpected { protocol_id: protocol, opcode: msg });
     }
-    if be16(data, 2).map(usize::from) != Some(data.len()) {
+    if read_u16(data, 2).map(usize::from) != Some(data.len()) {
         return Err(ProtocolError::BadLength);
     }
     let body = &data[BODY..];
-    let groups = be16(body, 8).ok_or_else(|| bad("no group count"))?;
+    let groups = read_u16(body, 8).ok_or_else(|| bad("no group count"))?;
     if groups == 0 {
         return Err(bad("zero interface groups"));
     }
@@ -450,7 +441,7 @@ pub fn parse_interface_statistics(data: &[u8]) -> Result<Vec<InterfaceTraffic>, 
     if outer_end > body.len() {
         return Err(bad("group table overruns the message"));
     }
-    let header_at = usize::from(be16(body, ptrs_end).ok_or_else(|| bad("no header pointer"))?);
+    let header_at = usize::from(read_u16(body, ptrs_end).ok_or_else(|| bad("no header pointer"))?);
     if header_at < outer_end || header_at >= body.len() {
         return Err(bad("header pointer out of range"));
     }
@@ -458,18 +449,18 @@ pub fn parse_interface_statistics(data: &[u8]) -> Result<Vec<InterfaceTraffic>, 
     let mut starts = vec![header_at, body.len()];
     let mut group_records: Vec<Vec<usize>> = Vec::with_capacity(usize::from(groups));
     for g in 0..usize::from(groups) {
-        let gp = usize::from(be16(body, 10 + g * 2).ok_or_else(|| bad("group pointer"))?);
+        let gp = usize::from(read_u16(body, 10 + g * 2).ok_or_else(|| bad("group pointer"))?);
         if gp < outer_end || starts.contains(&gp) {
             return Err(bad("group pointer out of range or repeated"));
         }
-        let n = usize::from(be16(body, gp).ok_or_else(|| bad("group overruns"))?);
+        let n = usize::from(read_u16(body, gp).ok_or_else(|| bad("group overruns"))?);
         if gp + 2 + n * 2 > body.len() {
             return Err(bad("record table overruns"));
         }
         starts.push(gp);
         let mut recs = Vec::with_capacity(n);
         for k in 0..n {
-            let rp = usize::from(be16(body, gp + 2 + k * 2).ok_or_else(|| bad("record pointer"))?);
+            let rp = usize::from(read_u16(body, gp + 2 + k * 2).ok_or_else(|| bad("record pointer"))?);
             if rp < outer_end || rp + MIN_RECORD > body.len() {
                 return Err(bad("record pointer out of range"));
             }
@@ -487,16 +478,16 @@ pub fn parse_interface_statistics(data: &[u8]) -> Result<Vec<InterfaceTraffic>, 
         let selected = recs.iter().find_map(|&rp| {
             let end = starts.iter().copied().find(|s| *s > rp)?;
             let r = body.get(rp..end)?;
-            if r.len() < MIN_RECORD || be32(r, 16)? & 0xFFFF_0000 != 0 {
+            if r.len() < MIN_RECORD || read_u32(r, 16)? & 0xFFFF_0000 != 0 {
                 return None;
             }
             Some(InterfaceTraffic {
                 index: g as u16,
-                tx_bits_per_second: u64::from(be32(r, 0)?) * 8,
-                rx_bits_per_second: u64::from(be32(r, 4)?) * 8,
-                tx_errors: be32(r, 8)?,
-                rx_errors: be32(r, 12)?,
-                speed_mbps: Some(be32(r, 20)?),
+                tx_bits_per_second: u64::from(read_u32(r, 0)?) * 8,
+                rx_bits_per_second: u64::from(read_u32(r, 4)?) * 8,
+                tx_errors: read_u32(r, 8)?,
+                rx_errors: read_u32(r, 12)?,
+                speed_mbps: Some(read_u32(r, 20)?),
             })
         });
         out.extend(selected);
@@ -541,11 +532,7 @@ pub fn encode_heartbeat(sequence: u16, eui64: [u8; 8], clock_offset_ppb: i32, tx
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn hex(s: &str) -> Vec<u8> {
-        let s: String = s.split_whitespace().collect();
-        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
-    }
+    use crate::protocol::wire::test_support::hex;
 
     fn packet(records: &[u8]) -> Vec<u8> {
         let mut d = vec![0u8; HEARTBEAT_HEADER_SIZE];

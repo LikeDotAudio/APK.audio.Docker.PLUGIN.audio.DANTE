@@ -56,7 +56,8 @@ pub struct FlowView {
     pub slots: Vec<SlotView>,
 }
 
-fn word(d: Direction) -> &'static str {
+/// `tx` / `rx` — the one spelling of a direction on the bus and in flow keys.
+pub(crate) fn direction_word(d: Direction) -> &'static str {
     match d {
         Direction::Tx => "tx",
         Direction::Rx => "rx",
@@ -65,7 +66,7 @@ fn word(d: Direction) -> &'static str {
 
 /// `tx-3`, `rx-1` — stable per flow while the flow lives.
 pub fn flow_key(f: &Flow) -> String {
-    format!("{}-{}", word(f.direction), f.id)
+    format!("{}-{}", direction_word(f.direction), f.id)
 }
 
 fn same_destination(a: &Flow, b: &Flow) -> bool {

@@ -8,45 +8,26 @@
 //! written against the [`Transport`] trait so a test drives it with
 //! [`MockTransport`] or the virtual device in `sim`, never a real network.
 
-use std::net::IpAddr;
-use std::time::Duration;
+mod contract;
+mod local_ip;
+mod local_mac;
+mod mock;
+mod packet;
+#[cfg(test)]
+mod test_support;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TransportError {
-    /// No reply inside the timeout, after every retry.
-    Timeout,
-    /// The OS said no — bind, send or receive failed.
-    Io(String),
-}
+pub use contract::{Transport, TransportError};
+pub use local_ip::{local_ipv4_addrs, local_ipv4_for};
+pub use local_mac::{local_mac_for, mac_of_iface};
+pub use mock::MockTransport;
 
-impl std::fmt::Display for TransportError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            TransportError::Timeout => write!(f, "no reply (timeout)"),
-            TransportError::Io(e) => write!(f, "i/o: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for TransportError {}
-
-/// Request/response over UDP. Implementations must be safe to share between
-/// the controller's worker threads.
-pub trait Transport: Send + Sync {
-    /// Send `packet` to `addr:port` and return the first reply that carries
-    /// `transaction_id` (bytes 4..6 of ARC/CMC packets), or an error.
-    fn request(
-        &self,
-        addr: IpAddr,
-        port: u16,
-        transaction_id: u16,
-        packet: &[u8],
-        timeout: Duration,
-    ) -> Result<Vec<u8>, TransportError>;
-
-    /// Fire and forget.
-    fn send(&self, addr: IpAddr, port: u16, packet: &[u8]) -> Result<(), TransportError>;
-}
+use packet::*;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 // ════════════════════════════════════════════════════════════════════════════
 // Implementations. Reference (public domain, Unlicense): chris-ritsen/
@@ -55,35 +36,6 @@ pub trait Transport: Send + Sync {
 // host-MAC lookup). Ported, then reshaped for a shared, multi-threaded
 // controller.
 // ════════════════════════════════════════════════════════════════════════════
-
-use std::collections::HashMap;
-use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
-use std::time::Instant;
-
-/// The largest datagram UDP can carry. Dante replies are far smaller, but a
-/// short buffer silently truncates, and a truncated page parses as garbage.
-const MAX_DATAGRAM: usize = 65_536;
-
-/// A reply must at least reach the transaction id (bytes 4..6) to be matched.
-const MIN_MATCHABLE: usize = 6;
-
-/// Pull the transaction id out of an ARC/CMC packet, if it is long enough.
-fn transaction_id_of(packet: &[u8]) -> Option<u16> {
-    packet.get(4..6).map(|b| u16::from_be_bytes([b[0], b[1]]))
-}
-
-/// Pull the opcode out of an ARC/CMC packet (bytes 6..8), if present.
-fn opcode_of(packet: &[u8]) -> Option<u16> {
-    packet.get(6..8).map(|b| u16::from_be_bytes([b[0], b[1]]))
-}
-
-fn io_err(e: io::Error) -> TransportError {
-    TransportError::Io(e.to_string())
-}
 
 // ── UdpTransport ───────────────────────────────────────────────────────────
 
@@ -224,105 +176,6 @@ impl Transport for UdpTransport {
     fn send(&self, addr: IpAddr, port: u16, packet: &[u8]) -> Result<(), TransportError> {
         let socket = Self::socket_for(addr).map_err(io_err)?;
         socket.send_to(packet, SocketAddr::new(addr, port)).map_err(io_err)?;
-        Ok(())
-    }
-}
-
-// ── MockTransport ──────────────────────────────────────────────────────────
-
-type Responder = Arc<dyn Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync>;
-
-/// A scripted transport for tests: no sockets at all.
-///
-/// Script it with [`on`](MockTransport::on) — keyed by (port, opcode), the
-/// opcode read from bytes 6..8 of the request — and read back everything the
-/// code under test transmitted with [`sent`](MockTransport::sent). A request
-/// with no script, or whose script returns `None`, times out — which is how a
-/// test plays a silent or unplugged device.
-///
-/// Scripts are added through `&self`, so a mock already wrapped in the
-/// `Arc<dyn Transport>` the controller holds can still be re-scripted mid-test.
-#[derive(Default)]
-pub struct MockTransport {
-    scripts: Mutex<HashMap<(u16, u16), Responder>>,
-    sent: Mutex<Vec<(IpAddr, u16, Vec<u8>)>>,
-}
-
-impl MockTransport {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Answer requests to `port` with `opcode` by calling `reply(request)`.
-    /// A later `on` for the same key replaces the earlier one.
-    pub fn on(
-        &self,
-        port: u16,
-        opcode: u16,
-        reply: impl Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
-    ) -> &Self {
-        if let Ok(mut s) = self.scripts.lock() {
-            s.insert((port, opcode), Arc::new(reply));
-        }
-        self
-    }
-
-    /// Remove the script for (port, opcode) — the device goes quiet.
-    pub fn forget(&self, port: u16, opcode: u16) {
-        if let Ok(mut s) = self.scripts.lock() {
-            s.remove(&(port, opcode));
-        }
-    }
-
-    /// Every datagram handed to `request` or `send`, in order.
-    pub fn sent(&self) -> Vec<(IpAddr, u16, Vec<u8>)> {
-        self.sent.lock().map(|s| s.clone()).unwrap_or_default()
-    }
-
-    pub fn clear_sent(&self) {
-        if let Ok(mut s) = self.sent.lock() {
-            s.clear();
-        }
-    }
-
-    fn record(&self, addr: IpAddr, port: u16, packet: &[u8]) {
-        if let Ok(mut s) = self.sent.lock() {
-            s.push((addr, port, packet.to_vec()));
-        }
-    }
-}
-
-impl Transport for MockTransport {
-    fn request(
-        &self,
-        addr: IpAddr,
-        port: u16,
-        transaction_id: u16,
-        packet: &[u8],
-        _timeout: Duration,
-    ) -> Result<Vec<u8>, TransportError> {
-        self.record(addr, port, packet);
-        let Some(opcode) = opcode_of(packet) else {
-            return Err(TransportError::Timeout);
-        };
-        // Clone the responder out so the script runs without the lock held —
-        // a script may itself call `on`/`sent`.
-        let responder = self
-            .scripts
-            .lock()
-            .ok()
-            .and_then(|s| s.get(&(port, opcode)).cloned());
-        let reply = responder.and_then(|r| r(packet)).ok_or(TransportError::Timeout)?;
-        // Hold the mock to the same rule as the wire: a reply carrying the
-        // wrong id is not an answer.
-        if transaction_id_of(&reply) != Some(transaction_id) {
-            return Err(TransportError::Timeout);
-        }
-        Ok(reply)
-    }
-
-    fn send(&self, addr: IpAddr, port: u16, packet: &[u8]) -> Result<(), TransportError> {
-        self.record(addr, port, packet);
         Ok(())
     }
 }
@@ -474,256 +327,12 @@ impl Drop for ListenerHandle {
     }
 }
 
-// ── Local addressing ───────────────────────────────────────────────────────
-
-/// The local IPv4 the kernel would use to reach `dest` — found by
-/// `connect()`ing a UDP socket (no packet is sent) and reading its local
-/// address. For an IPv6 `dest` the answer is `None`; for an IPv4-mapped v6
-/// address the embedded v4 is used.
-pub fn local_ipv4_for(dest: IpAddr) -> Option<Ipv4Addr> {
-    let IpAddr::V4(v4) = dest.to_canonical() else {
-        return None;
-    };
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    // Port 9 (discard) — connect() on UDP only consults the routing table.
-    socket.connect((v4, 9)).ok()?;
-    match socket.local_addr().ok()?.ip() {
-        IpAddr::V4(a) if !a.is_unspecified() => Some(a),
-        _ => None,
-    }
-}
-
-/// The MAC of the interface that carries traffic to `dest` — what Dante
-/// conmon/metering packets must carry as the controller's identity.
-///
-/// Linux only, and without `unsafe` or shelling out: the egress interface is
-/// the longest-prefix, lowest-metric match in `/proc/net/route` (IPv4) or
-/// `/proc/net/ipv6_route` (IPv6) — the same main-table lookup the kernel
-/// makes, and the kernel picks its source address on that same interface, so
-/// it is the interface owning [`local_ipv4_for`]'s answer. The MAC is then
-/// `/sys/class/net/<if>/address`. Loopback (all-zero MAC) and policy-routed
-/// setups outside the main table give `None`.
-pub fn local_mac_for(dest: IpAddr) -> Option<[u8; 6]> {
-    let iface = match dest.to_canonical() {
-        IpAddr::V4(v4) => {
-            let table = std::fs::read_to_string("/proc/net/route").ok()?;
-            route_iface_v4(&table, v4)?
-        }
-        IpAddr::V6(v6) => {
-            let table = std::fs::read_to_string("/proc/net/ipv6_route").ok()?;
-            route_iface_v6(&table, v6)?
-        }
-    };
-    mac_of_iface(&iface)
-}
-
-/// `/sys/class/net/<iface>/address` → bytes; `None` for all-zero (loopback,
-/// tunnels) or anything unreadable. The name is refused if it could escape
-/// the directory.
-pub fn mac_of_iface(iface: &str) -> Option<[u8; 6]> {
-    if iface.is_empty() || iface.contains('/') || iface.contains("..") {
-        return None;
-    }
-    let text = std::fs::read_to_string(format!("/sys/class/net/{iface}/address")).ok()?;
-    parse_mac(&text).filter(|m| m.iter().any(|b| *b != 0))
-}
-
-/// "aa:bb:cc:dd:ee:ff" → bytes.
-fn parse_mac(text: &str) -> Option<[u8; 6]> {
-    let mut mac = [0u8; 6];
-    let mut parts = text.trim().split(':');
-    for slot in &mut mac {
-        *slot = u8::from_str_radix(parts.next()?, 16).ok()?;
-    }
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(mac)
-}
-
-/// Longest-prefix match over `/proc/net/route` text. Addresses and masks are
-/// hex in host byte order (little-endian on every Linux target we build for),
-/// so they are read as u32 and converted with `from_le` — i.e. the file's
-/// bytes are the address in network order.
-fn route_iface_v4(table: &str, dest: Ipv4Addr) -> Option<String> {
-    const RTF_UP: u32 = 0x0001;
-    let d = u32::from(dest);
-    let mut best: Option<(u32, u32, String)> = None; // (prefix len, metric, iface)
-    for line in table.lines().skip(1) {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() < 8 {
-            continue;
-        }
-        let (Ok(net), Ok(flags), Ok(metric), Ok(mask)) = (
-            u32::from_str_radix(f[1], 16),
-            u32::from_str_radix(f[3], 16),
-            f[6].parse::<u32>(),
-            u32::from_str_radix(f[7], 16),
-        ) else {
-            continue;
-        };
-        if flags & RTF_UP == 0 {
-            continue;
-        }
-        let net = u32::from_be_bytes(net.to_le_bytes());
-        let mask = u32::from_be_bytes(mask.to_le_bytes());
-        if d & mask != net & mask {
-            continue;
-        }
-        let len = mask.count_ones();
-        let better = match &best {
-            None => true,
-            Some((bl, bm, _)) => len > *bl || (len == *bl && metric < *bm),
-        };
-        if better {
-            best = Some((len, metric, f[0].to_string()));
-        }
-    }
-    best.map(|(_, _, i)| i)
-}
-
-/// Longest-prefix match over `/proc/net/ipv6_route` text (32-hex address,
-/// hex prefix length, …, metric at field 5, iface last). Loopback and
-/// reject routes (iface `lo`) are left in — `mac_of_iface` refuses `lo`'s
-/// all-zero MAC anyway.
-fn route_iface_v6(table: &str, dest: Ipv6Addr) -> Option<String> {
-    let d = u128::from(dest);
-    let mut best: Option<(u32, u32, String)> = None;
-    for line in table.lines() {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() < 10 {
-            continue;
-        }
-        let (Ok(net), Ok(len), Ok(metric)) = (
-            u128::from_str_radix(f[0], 16),
-            u32::from_str_radix(f[1], 16),
-            u32::from_str_radix(f[5], 16),
-        ) else {
-            continue;
-        };
-        if len > 128 {
-            continue;
-        }
-        let mask = if len == 0 { 0 } else { u128::MAX << (128 - len) };
-        if d & mask != net & mask {
-            continue;
-        }
-        let better = match &best {
-            None => true,
-            Some((bl, bm, _)) => len > *bl || (len == *bl && metric < *bm),
-        };
-        if better {
-            best = Some((len, metric, f[9].to_string()));
-        }
-    }
-    best.map(|(_, _, i)| i)
-}
-
-/// Every local, non-loopback IPv4 address, from `/proc/net/fib_trie` (the
-/// `/32 host LOCAL` leaves). Used to join a multicast group on every
-/// interface. Empty off Linux or when /proc is not mounted.
-pub fn local_ipv4_addrs() -> Vec<Ipv4Addr> {
-    std::fs::read_to_string("/proc/net/fib_trie")
-        .map(|t| parse_fib_trie_locals(&t))
-        .unwrap_or_default()
-}
-
-fn parse_fib_trie_locals(text: &str) -> Vec<Ipv4Addr> {
-    let mut out = Vec::new();
-    let mut last: Option<Ipv4Addr> = None;
-    for line in text.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("|--") {
-            last = rest.trim().parse().ok();
-        } else if t.starts_with("/32")
-            && t.contains("host LOCAL")
-            && let Some(ip) = last.take()
-            && !ip.is_loopback()
-            && !out.contains(&ip)
-        {
-            out.push(ip);
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::thread;
-
-    const LO: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
-
-    /// A 10-byte ARC-shaped packet: protocol, length, txn, opcode, result.
-    fn packet(txn: u16, opcode: u16) -> Vec<u8> {
-        let mut p = vec![0x27, 0xFF, 0x00, 0x0A];
-        p.extend_from_slice(&txn.to_be_bytes());
-        p.extend_from_slice(&opcode.to_be_bytes());
-        p.extend_from_slice(&[0x00, 0x00]);
-        p
-    }
-
-    /// What the loopback "device" does with each request it receives.
-    #[derive(Clone, Copy)]
-    enum Behaviour {
-        /// Echo with result=success.
-        Echo,
-        /// Send two strays (wrong txn; then garbage too short) before the answer.
-        StraysFirst,
-        /// Swallow the first request, answer the resend.
-        DropFirst,
-        /// Never answer.
-        Silent,
-        /// Wait `ms` then echo — used to interleave concurrent requests.
-        Delay(u64),
-    }
-
-    /// A UDP "device" on 127.0.0.1:ephemeral. Returns its port and a channel of
-    /// every request it saw.
-    fn device(behaviour: Behaviour) -> (u16, mpsc::Receiver<Vec<u8>>) {
-        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind device");
-        let port = sock.local_addr().expect("addr").port();
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let mut buf = [0u8; 2048];
-            let mut seen = 0u32;
-            sock.set_read_timeout(Some(Duration::from_secs(5))).ok();
-            while let Ok((n, from)) = sock.recv_from(&mut buf) {
-                seen += 1;
-                let req = buf[..n].to_vec();
-                if tx.send(req.clone()).is_err() {
-                    return;
-                }
-                let mut reply = req.clone();
-                if reply.len() >= 10 {
-                    reply[8..10].copy_from_slice(&1u16.to_be_bytes());
-                }
-                match behaviour {
-                    Behaviour::Echo => {}
-                    Behaviour::StraysFirst => {
-                        let mut stray = reply.clone();
-                        stray[4] ^= 0xFF;
-                        sock.send_to(&stray, from).ok();
-                        sock.send_to(&[1, 2, 3], from).ok();
-                    }
-                    Behaviour::DropFirst if seen == 1 => continue,
-                    Behaviour::DropFirst => {}
-                    Behaviour::Silent => continue,
-                    Behaviour::Delay(ms) => {
-                        let s = sock.try_clone().expect("clone");
-                        thread::spawn(move || {
-                            thread::sleep(Duration::from_millis(ms));
-                            s.send_to(&reply, from).ok();
-                        });
-                        continue;
-                    }
-                }
-                sock.send_to(&reply, from).ok();
-            }
-        });
-        (port, rx)
-    }
+    use super::test_support::*;
 
     #[test]
     fn request_returns_the_matching_reply() {
@@ -845,47 +454,6 @@ mod tests {
         assert_eq!(r.map(|p| transaction_id_of(&p)), Ok(Some(42)));
     }
 
-    // ── MockTransport ──
-
-    #[test]
-    fn mock_answers_by_port_and_opcode_and_records() {
-        let m = MockTransport::new();
-        m.on(4440, 0x1000, |req| {
-            let mut r = req.to_vec();
-            r[9] = 1;
-            Some(r)
-        })
-        .on(8800, 0x1000, |_| None);
-        let ok = m.request(LO, 4440, 11, &packet(11, 0x1000), Duration::ZERO).expect("scripted");
-        assert_eq!(ok[9], 1);
-        // Same opcode, other port: scripted to stay silent.
-        assert_eq!(m.request(LO, 8800, 12, &packet(12, 0x1000), Duration::ZERO), Err(TransportError::Timeout));
-        // Unscripted opcode.
-        assert_eq!(m.request(LO, 4440, 13, &packet(13, 0x2000), Duration::ZERO), Err(TransportError::Timeout));
-        // Too short to carry an opcode.
-        assert_eq!(m.request(LO, 4440, 14, &[0, 1, 2], Duration::ZERO), Err(TransportError::Timeout));
-        m.send(LO, 8700, &[9, 9]).expect("send");
-        let sent = m.sent();
-        assert_eq!(sent.len(), 5);
-        assert_eq!(sent[0], (LO, 4440, packet(11, 0x1000)));
-        assert_eq!(sent[4], (LO, 8700, vec![9, 9]));
-        m.clear_sent();
-        assert!(m.sent().is_empty());
-    }
-
-    #[test]
-    fn mock_rejects_a_reply_with_the_wrong_txn_and_can_be_rescripted() {
-        let m = Arc::new(MockTransport::new());
-        m.on(4440, 1, |_| Some(packet(999, 1)));
-        assert_eq!(m.request(LO, 4440, 1, &packet(1, 1), Duration::ZERO), Err(TransportError::Timeout));
-        // Rescript through the Arc the controller would hold.
-        let as_dyn: Arc<dyn Transport> = m.clone();
-        m.on(4440, 1, |req| Some(req.to_vec()));
-        assert!(as_dyn.request(LO, 4440, 1, &packet(1, 1), Duration::ZERO).is_ok());
-        m.forget(4440, 1);
-        assert!(as_dyn.request(LO, 4440, 1, &packet(1, 1), Duration::ZERO).is_err());
-    }
-
     // ── MulticastListener ──
 
     #[test]
@@ -956,76 +524,4 @@ mod tests {
         h.stop();
     }
 
-    // ── Local addressing ──
-
-    #[test]
-    fn local_ipv4_for_loopback_is_loopback() {
-        assert_eq!(local_ipv4_for(LO), Some(Ipv4Addr::LOCALHOST));
-        assert_eq!(local_ipv4_for(IpAddr::V6(Ipv6Addr::LOCALHOST)), None);
-    }
-
-    #[test]
-    fn loopback_has_no_mac() {
-        assert_eq!(mac_of_iface("lo"), None);
-        assert_eq!(mac_of_iface("../etc"), None);
-    }
-
-    #[test]
-    fn parse_mac_accepts_sysfs_text_only() {
-        assert_eq!(parse_mac("00:1d:c1:0a:0b:ff\n"), Some([0x00, 0x1d, 0xc1, 0x0a, 0x0b, 0xff]));
-        assert_eq!(parse_mac("00:1d:c1:0a:0b"), None);
-        assert_eq!(parse_mac("00:1d:c1:0a:0b:ff:01"), None);
-        assert_eq!(parse_mac("zz:1d:c1:0a:0b:ff"), None);
-    }
-
-    const ROUTE: &str = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
-enp12s0\t00000000\t012C2C2C\t0003\t0\t0\t100\t00000000\t0\t0\t0
-wlp13s0\t00000000\t012C2C2C\t0003\t0\t0\t600\t00000000\t0\t0\t0
-enp12s0\t00002C2C\t00000000\t0001\t0\t0\t100\t0000FFFF\t0\t0\t0
-docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0
-down0\t0000A8C0\t00000000\t0000\t0\t0\t0\t00FFFFFF\t0\t0\t0
-";
-
-    #[test]
-    fn route_lookup_picks_longest_prefix_then_lowest_metric() {
-        assert_eq!(route_iface_v4(ROUTE, Ipv4Addr::new(44, 44, 1, 2)).as_deref(), Some("enp12s0"));
-        assert_eq!(route_iface_v4(ROUTE, Ipv4Addr::new(172, 17, 0, 5)).as_deref(), Some("docker0"));
-        // Default route: enp12s0 (metric 100) beats wlp13s0 (600).
-        assert_eq!(route_iface_v4(ROUTE, Ipv4Addr::new(8, 8, 8, 8)).as_deref(), Some("enp12s0"));
-        // A route that is not UP is skipped.
-        assert_eq!(route_iface_v4(ROUTE, Ipv4Addr::new(192, 168, 0, 9)).as_deref(), Some("enp12s0"));
-        assert_eq!(route_iface_v4("garbage\nnot a route\n", Ipv4Addr::new(1, 1, 1, 1)), None);
-    }
-
-    #[test]
-    fn route_lookup_v6() {
-        let t = "fe800000000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001 eth1
-00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000400 00000001 00000000 00000003 eth0
-";
-        let ll: Ipv6Addr = "fe80::1234".parse().expect("v6");
-        assert_eq!(route_iface_v6(t, ll).as_deref(), Some("eth1"));
-        let global: Ipv6Addr = "2001:db8::1".parse().expect("v6");
-        assert_eq!(route_iface_v6(t, global).as_deref(), Some("eth0"));
-    }
-
-    #[test]
-    fn fib_trie_lists_local_addresses_once() {
-        let t = "Main:
-  +-- 0.0.0.0/0 3 0 5
-     |-- 0.0.0.0
-        /0 universe UNICAST
-     +-- 44.44.0.0/16 2 0 2
-        |-- 44.44.44.166
-           /32 host LOCAL
-        |-- 44.44.255.255
-           /32 link BROADCAST
-  +-- 127.0.0.0/8 2 0 2
-     |-- 127.0.0.1
-        /32 host LOCAL
-Local:
-        |-- 44.44.44.166
-           /32 host LOCAL
-";
-        assert_eq!(parse_fib_trie_locals(t), vec![Ipv4Addr::new(44, 44, 44, 166)]);
-    }
 }

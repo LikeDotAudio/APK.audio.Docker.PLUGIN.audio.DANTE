@@ -20,4 +20,4 @@ socket2 = "0.6"
 apkaudio-maclookup = { path = "../../../LIBRARY/lib:MAC_LOOKUP/SRC" }
 # The SAP payload is an SDP record — the same grammar RAVENNA announces over
 # RTSP — so the parser is shared rather than written twice.
-apkaudio-ravenna = { path = "../../plugin:RAVENNA/SRC" }
+apkaudio-ravenna = { path = "../../PLUGIN:RAVENNA/SRC" }

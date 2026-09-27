@@ -43,187 +43,23 @@
 //! `dante/{metering,heartbeat_connection_health,interface_statistics}.py`.
 //! Every test below uses bytes captured from real devices by that project.
 
+mod consts;
+mod envelope;
+mod identity;
+mod presence;
+mod values;
+
+pub use consts::*;
+pub use envelope::{Record, records};
+pub use identity::mac_from_eui64;
+pub use presence::SignalPresence;
+pub use values::{FlowHealth, Heartbeat, InterfaceTraffic};
+
 use super::ProtocolError;
 use super::bytes::{read_u16, read_u32};
-use crate::model::{ClockStatus, Direction};
+use crate::model::Direction;
+use identity::{eui_of, hex_id};
 use std::collections::BTreeMap;
-
-pub const HEARTBEAT_PROTOCOL: u16 = 0xFFFE;
-pub const HEARTBEAT_HEADER_SIZE: usize = 0x20;
-
-pub const RECORD_INTERFACE_TRAFFIC: u16 = 0x8000;
-pub const RECORD_CLOCK_OFFSET: u16 = 0x8001;
-pub const RECORD_SIGNAL_PRESENCE: u16 = 0x8002;
-pub const RECORD_FLOW_LATENCY: u16 = 0x8003;
-pub const RECORD_LATE_PACKETS: u16 = 0x8004;
-
-/// Conmon message type of the interface-statistics status.
-pub const CONMON_INTERFACE_STATISTICS: u16 = 0x0040;
-
-// ── values ────────────────────────────────────────────────────────────────
-
-/// Traffic on one network interface (0 = primary, 1 = secondary…).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct InterfaceTraffic {
-    pub index: u16,
-    pub tx_bits_per_second: u64,
-    pub rx_bits_per_second: u64,
-    /// Cumulative since the device's last counter reset.
-    pub tx_errors: u32,
-    pub rx_errors: u32,
-    /// Link speed, Mbit/s — only the conmon 0x0040 message reports it.
-    pub speed_mbps: Option<u32>,
-}
-
-/// Health of one receive flow (0-based flow index, as the device numbers
-/// them). Latency and late packets arrive in separate records; either may be
-/// missing from a given heartbeat.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct FlowHealth {
-    pub flow_index: u16,
-    pub latency_samples: Option<u32>,
-    pub sample_rate: Option<u32>,
-    /// `round(samples * 1e9 / rate)` — the reference's formula.
-    pub latency_ns: Option<u64>,
-    /// Cumulative late packets.
-    pub late_packets: Option<u32>,
-}
-
-/// What a signal-presence byte means (Audinate's bands, per the reference).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SignalPresence {
-    /// `0x00`
-    Clipping,
-    /// `0x01..=0x7B`
-    Present,
-    /// `0x7C..=0xFD`
-    BelowThreshold,
-    /// `0xFE`
-    Muted,
-    /// `0xFF`
-    Unknown,
-}
-
-impl SignalPresence {
-    pub fn classify(raw: u8) -> Self {
-        match raw {
-            0x00 => Self::Clipping,
-            0x01..=0x7B => Self::Present,
-            0x7C..=0xFD => Self::BelowThreshold,
-            0xFE => Self::Muted,
-            0xFF => Self::Unknown,
-        }
-    }
-    /// Is there audio? `None` when the device does not know.
-    pub fn has_signal(self) -> Option<bool> {
-        match self {
-            Self::Clipping | Self::Present => Some(true),
-            Self::BelowThreshold | Self::Muted => Some(false),
-            Self::Unknown => None,
-        }
-    }
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Clipping => "clipping",
-            Self::Present => "signal_present",
-            Self::BelowThreshold => "below_threshold",
-            Self::Muted => "muted",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
-/// One decoded heartbeat.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct Heartbeat {
-    /// Heartbeat sequence number (bytes 4..6).
-    pub sequence: u16,
-    /// The device's EUI-64 as 16 lower-case hex digits, when it is real
-    /// (not all-zero / all-FF).
-    pub device_id: Option<String>,
-    /// MAC derived from the EUI-64 (see [`mac_from_eui64`]).
-    pub mac: Option<[u8; 6]>,
-    /// ALWAYS `None` today: no heartbeat record observed so far carries clock
-    /// role / lock / leader — only the frequency offset below. Kept so the
-    /// shape matches the contract and a future record decoder can fill it;
-    /// clock role comes from `protocol::conmon::parse_clock_status`.
-    pub clock: Option<ClockStatus>,
-    /// Clock frequency offset against the leader, signed ppb (record 0x8001).
-    /// The last valid record wins.
-    pub clock_offset_ppb: Option<i32>,
-    /// `(direction, 1-based channel, has signal)`; channels whose byte is
-    /// 0xFF ("unknown") are left out.
-    pub signal: Vec<(Direction, u16, bool)>,
-    /// The raw presence byte per channel, nothing left out.
-    pub signal_raw: Vec<(Direction, u16, u8)>,
-    pub interfaces: Vec<InterfaceTraffic>,
-    /// Per receive flow, sorted by flow index.
-    pub health: Vec<FlowHealth>,
-}
-
-// ── envelope + record chain ───────────────────────────────────────────────
-
-/// One raw record: its type and all its bytes (header included).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Record<'a> {
-    pub record_type: u16,
-    pub bytes: &'a [u8],
-}
-
-/// Validate the envelope and split the record chain.
-pub fn records(data: &[u8]) -> Result<Vec<Record<'_>>, ProtocolError> {
-    if data.len() < HEARTBEAT_HEADER_SIZE {
-        return Err(ProtocolError::Truncated { needed: HEARTBEAT_HEADER_SIZE, got: data.len() });
-    }
-    let protocol = read_u16(data, 0).unwrap_or(0);
-    if protocol != HEARTBEAT_PROTOCOL {
-        return Err(ProtocolError::Unexpected { protocol_id: protocol, opcode: 0 });
-    }
-    if read_u16(data, 2).map(usize::from) != Some(data.len()) {
-        return Err(ProtocolError::BadLength);
-    }
-    let mut out = Vec::new();
-    let mut off = HEARTBEAT_HEADER_SIZE;
-    while off < data.len() {
-        let len = usize::from(read_u16(data, off).ok_or(ProtocolError::Truncated { needed: off + 2, got: data.len() })?);
-        if len < 4 || len % 4 != 0 {
-            return Err(ProtocolError::Malformed(format!("heartbeat record length {len} at {off}")));
-        }
-        let bytes = data
-            .get(off..off + len)
-            .ok_or(ProtocolError::Truncated { needed: off + len, got: data.len() })?;
-        out.push(Record { record_type: read_u16(bytes, 2).unwrap_or(0), bytes });
-        off += len;
-    }
-    Ok(out)
-}
-
-/// A device's MAC from its 64-bit identifier. Two encodings are seen on the
-/// wire: the IEEE `OUI:FFFE:NIC` form (`001dc1fffe50368b` → `00:1d:c1:50:36:8b`,
-/// AVIO adapters) and `MAC:0000` (`001dc10812580000` → `00:1d:c1:08:12:58`,
-/// Brooklyn/Ultimo cards and the Shure AD4D). Anything else → `None`.
-pub fn mac_from_eui64(eui: &[u8; 8]) -> Option<[u8; 6]> {
-    if eui.iter().all(|b| *b == 0) || eui.iter().all(|b| *b == 0xFF) {
-        return None;
-    }
-    if eui[3] == 0xFF && eui[4] == 0xFE {
-        return Some([eui[0], eui[1], eui[2], eui[5], eui[6], eui[7]]);
-    }
-    if eui[6] == 0 && eui[7] == 0 {
-        return Some([eui[0], eui[1], eui[2], eui[3], eui[4], eui[5]]);
-    }
-    None
-}
-
-fn eui_of(data: &[u8]) -> Option<[u8; 8]> {
-    let mut e = [0u8; 8];
-    e.copy_from_slice(data.get(8..16)?);
-    (!e.iter().all(|b| *b == 0) && !e.iter().all(|b| *b == 0xFF)).then_some(e)
-}
-
-fn hex_id(e: &[u8; 8]) -> String {
-    e.iter().map(|b| format!("{b:02x}")).collect()
-}
 
 /// `length | type | ext_len=4 | payload_len` with `8 + ext + payload == len`.
 fn standard_geometry(r: &[u8]) -> bool {
@@ -702,21 +538,6 @@ mod tests {
         let mut conmon = good.clone();
         conmon[1] = 0xFF;
         assert!(matches!(parse_heartbeat(&conmon), Err(ProtocolError::Unexpected { .. })));
-    }
-
-    #[test]
-    fn eui_to_mac() {
-        let f = |s: &str| {
-            let v = hex(s);
-            let mut e = [0u8; 8];
-            e.copy_from_slice(&v);
-            mac_from_eui64(&e)
-        };
-        assert_eq!(f("001dc1fffe50368b"), Some([0x00, 0x1D, 0xC1, 0x50, 0x36, 0x8B]));
-        assert_eq!(f("000eddfd4e130000"), Some([0x00, 0x0E, 0xDD, 0xFD, 0x4E, 0x13]));
-        assert_eq!(f("0000000000000000"), None);
-        assert_eq!(f("ffffffffffffffff"), None);
-        assert_eq!(f("0102030405060708"), None);
     }
 
     // upstream responses/tests/conmon.rs + tests/fixtures/interface_statistics

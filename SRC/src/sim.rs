@@ -37,6 +37,22 @@
 //! response parsers in `packages/netaudio-core/src/parser.rs` /
 //! `responses/`, which fix the byte layouts used here.
 
+mod config;
+mod opcodes;
+mod port_map;
+#[cfg(test)]
+mod test_support;
+mod wire;
+
+pub use config::VirtualDeviceConfig;
+pub use opcodes::{
+    CONMON_AES67_STATUS, CONMON_CLOCK_STATUS, CONMON_ENCODING_STATUS, CONMON_PROPERTY_CHANGE,
+    CONMON_RX_CHANNEL_CHANGE, CONMON_RX_FLOW_CHANGE, CONMON_SAMPLE_RATE_STATUS, CONMON_TX_FLOW_CHANGE,
+    CONMON_TX_LABEL_CHANGE,
+};
+pub use port_map::{arc_endpoint, PortMapTransport};
+pub use wire::arc_reply;
+
 use crate::model::Advertisement;
 use crate::protocol::{
     DEVICE_ARC_PORT, DEVICE_ARC_SECONDARY_PORT, DEVICE_CONTROL_PORT, DEVICE_SETTINGS_PORT,
@@ -44,221 +60,15 @@ use crate::protocol::{
     PROTOCOL_CMC, PROTOCOL_SETTINGS, RESULT_ERROR, RESULT_FRONTEND_UNAVAILABLE, RESULT_MORE_PAGES,
     RESULT_SUCCESS,
 };
-use crate::transport::{Transport, TransportError};
-use std::collections::{BTreeMap, HashMap};
+use opcodes::*;
+use wire::*;
+use std::collections::BTreeMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
-
-// ── Opcodes the sim answers (ARC, bytes 6..8) ─────────────────────────────
-const OP_CHANNEL_COUNT: u16 = 0x1000;
-const OP_DEVICE_NAME_SET: u16 = 0x1001;
-const OP_DEVICE_NAME: u16 = 0x1002;
-const OP_DEVICE_INFO: u16 = 0x1003;
-const OP_DEVICE_SETTINGS: u16 = 0x1100;
-const OP_DEVICE_SETTINGS_SET: u16 = 0x1101;
-const OP_PROPERTY_DIRECTORY: u16 = 0x1102;
-const OP_TX_CHANNELS: u16 = 0x2000;
-const OP_TX_CHANNEL_NAMES: u16 = 0x2010;
-const OP_TX_CHANNEL_NAME_SET: u16 = 0x2013;
-const OP_TX_FLOWS: u16 = 0x2200;
-const OP_TX_FLOW_LABELS: u16 = 0x2204;
-const OP_RX_CHANNELS: u16 = 0x3000;
-const OP_RX_CHANNEL_NAME_SET: u16 = 0x3001;
-const OP_SUBSCRIPTION_ADD: u16 = 0x3010;
-const OP_SUBSCRIPTION_REMOVE: u16 = 0x3014;
-const OP_RX_FLOWS: u16 = 0x3200;
-const OP_RX_PORT_RANGES: u16 = 0x3300;
-/// Modern (0x2809/0x280F) flow status — TX, and RX from a start flow.
-const OP_TX_FLOWS_MODERN: u16 = 0x2600;
-const OP_RX_FLOWS_MODERN: u16 = 0x3600;
-
-// ── Conmon message types (bytes 26..28 of a settings/conmon packet) ───────
-/// PTP clock status (reply / notification).
-pub const CONMON_CLOCK_STATUS: u16 = 0x0020;
-const CONMON_CLOCK_CONFIG: u16 = 0x0021;
-const CONMON_BOARD_INFO: u16 = 0x0060;
-const CONMON_BOARD_QUERY: u16 = 0x0061;
-const CONMON_IDENTIFY_ACK: u16 = 0x0062;
-const CONMON_IDENTIFY: u16 = 0x0063;
-/// Sample-rate status (reply / notification).
-pub const CONMON_SAMPLE_RATE_STATUS: u16 = 0x0080;
-const CONMON_SAMPLE_RATE_CONTROL: u16 = 0x0081;
-/// Encoding status (reply / notification).
-pub const CONMON_ENCODING_STATUS: u16 = 0x0082;
-const CONMON_ENCODING_CONTROL: u16 = 0x0083;
-const CONMON_PRODUCT_INFO: u16 = 0x00C0;
-const CONMON_PRODUCT_QUERY: u16 = 0x00C1;
-const CONMON_AES67_SET: u16 = 0x1006;
-/// AES67 current/new status (reply / notification).
-pub const CONMON_AES67_STATUS: u16 = 0x1007;
-const CONMON_LOCK_QUERY: u16 = 0x1008;
-const CONMON_LOCK_STATUS: u16 = 0x1009;
-/// "Something about my RX channels changed" (subscriptions, RX labels).
-pub const CONMON_RX_CHANNEL_CHANGE: u16 = 0x0102;
-/// "My TX labels changed".
-pub const CONMON_TX_LABEL_CHANGE: u16 = 0x0103;
-/// "My TX flows changed" (a receiver set one up or tore one down).
-pub const CONMON_TX_FLOW_CHANGE: u16 = 0x0104;
-/// "My RX flows changed".
-pub const CONMON_RX_FLOW_CHANGE: u16 = 0x0105;
-/// Generic property change — device name and latency travel here.
-pub const CONMON_PROPERTY_CHANGE: u16 = 0x0106;
-/// Record version the sim's bare publications carry (as `conmon` encodes).
-const VERSION_DEVICE: u16 = 0x0724;
-
-/// Records per page — the parser rejects a "more pages" answer that is not
-/// exactly this full (`parser.rs` RX_CHANNELS_PER_PAGE / TX_CHANNELS_PER_PAGE).
-const RX_PER_PAGE: usize = 16;
-const TX_PER_PAGE: usize = 32;
-const NAME_MAX: usize = 31;
-
-const HEADER: usize = 10;
-const CONMON_HEADER: usize = 32;
-
-/// Flow ids run 1..=32 (every capture's capacity, upstream's checks).
-const MAX_FLOWS: u16 = 32;
-/// Legacy flow pages are 16-slot windows (the captured capacity 0x10).
-const LEGACY_FLOW_WINDOW: u16 = 16;
-/// Modern RX status records per page — 16 × 92 B stays under upstream's
-/// 1400-byte modern flow datagram.
-const MODERN_RX_FLOWS_PER_PAGE: usize = 16;
-/// Receive flows land on ports 0x3800 + id — inside the range 0x3300
-/// (`OP_RX_PORT_RANGES`) reports, and the shape of every captured one.
-const RX_FLOW_PORT_BASE: u16 = 0x3800;
-/// Channel-count capability bit: "I author/list flows with the modern
-/// commands" (`arc::ChannelCount::modern_flow_authoring`).
-const CAPABILITY_MODERN_FLOWS: u16 = 0x1000;
-
-// ════════════════════════════════════════════════════════════════════════════
-// Configuration
-// ════════════════════════════════════════════════════════════════════════════
-
-/// What the virtual device is, before anything changes it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct VirtualDeviceConfig {
-    /// The advertised (and ARC-reported) device name.
-    pub name: String,
-    pub manufacturer: String,
-    pub model: String,
-    /// Model code as 0x1003 reports it (the "board" string).
-    pub model_id: String,
-    pub software_version: String,
-    /// Factory TX channel names; channel N is `tx_channels[N-1]`.
-    pub tx_channels: Vec<String>,
-    /// Factory RX channel names.
-    pub rx_channels: Vec<String>,
-    pub sample_rate: u32,
-    pub supported_sample_rates: Vec<u32>,
-    pub encoding: u8,
-    pub supported_encodings: Vec<u8>,
-    pub latency_us: u32,
-    /// Routes present at power-on: (rx channel, tx channel name, tx device).
-    pub subscriptions: Vec<(u16, String, String)>,
-    pub mac: [u8; 6],
-    /// Loopback address to bind; `None` picks the next free 127.0.0.x.
-    pub bind: Option<Ipv4Addr>,
-    /// True: the sim reports itself PTP leader; false: follower.
-    pub clock_leader: bool,
-    pub preferred_leader: bool,
-    pub aes67: bool,
-    /// `None`: the device speaks the LEGACY flow queries (0x2729 · 0x2200 /
-    /// 0x3200). `Some(0x2809 | 0x280F)`: it speaks only the MODERN status
-    /// queries (0x2600 / 0x3600) under that protocol id and refuses the
-    /// legacy ones — so which generation a controller asks is observable.
-    pub modern_flows: Option<u16>,
-    /// Say which generation it is: the channel-count capability bit and
-    /// mDNS `arcp_vers`. False: say nothing, so a controller must find out
-    /// by asking (the fallback path).
-    pub advertise_flow_generation: bool,
-}
-
-impl VirtualDeviceConfig {
-    /// A device named `name` with `tx` transmit and `rx` receive channels,
-    /// numbered the way most Dante gear ships them (`01`, `02`, …).
-    pub fn new(name: &str, tx: u16, rx: u16) -> Self {
-        let mac = mac_for(name);
-        Self {
-            name: name.to_string(),
-            manufacturer: "APK.audio".into(),
-            model: "Virtual Dante".into(),
-            model_id: "APKSIM".into(),
-            software_version: "4.2.0".into(),
-            tx_channels: (1..=tx).map(|n| format!("{n:02}")).collect(),
-            rx_channels: (1..=rx).map(|n| format!("{n:02}")).collect(),
-            sample_rate: 48_000,
-            supported_sample_rates: vec![44_100, 48_000, 88_200, 96_000],
-            encoding: 24,
-            supported_encodings: vec![16, 24, 32],
-            latency_us: 1_000,
-            subscriptions: Vec::new(),
-            mac,
-            bind: None,
-            clock_leader: false,
-            preferred_leader: false,
-            aes67: false,
-            modern_flows: None,
-            advertise_flow_generation: true,
-        }
-    }
-
-    /// Serve flows in the modern (ARC 0x2809) generation only.
-    pub fn modern_flows(mut self) -> Self {
-        self.modern_flows = Some(PROTOCOL_ARC_2809);
-        self
-    }
-
-    /// Advertise neither the capability bit nor a modern `arcp_vers`.
-    pub fn hide_flow_generation(mut self) -> Self {
-        self.advertise_flow_generation = false;
-        self
-    }
-
-    /// Replace the factory TX names.
-    pub fn with_tx_names(mut self, names: &[&str]) -> Self {
-        self.tx_channels = names.iter().map(|s| s.to_string()).collect();
-        self
-    }
-
-    /// Replace the factory RX names.
-    pub fn with_rx_names(mut self, names: &[&str]) -> Self {
-        self.rx_channels = names.iter().map(|s| s.to_string()).collect();
-        self
-    }
-
-    /// Start with `rx_channel` listening to `tx_channel@tx_device`.
-    pub fn with_subscription(mut self, rx_channel: u16, tx_channel: &str, tx_device: &str) -> Self {
-        self.subscriptions.push((rx_channel, tx_channel.into(), tx_device.into()));
-        self
-    }
-
-    pub fn leader(mut self) -> Self {
-        self.clock_leader = true;
-        self
-    }
-
-    pub fn bind(mut self, addr: Ipv4Addr) -> Self {
-        self.bind = Some(addr);
-        self
-    }
-}
-
-/// A locally-administered MAC derived from the name, so a sim's identity is
-/// stable across runs (tests can assert on it) and never collides with a
-/// real vendor OUI (bit 1 of the first octet set).
-fn mac_for(name: &str) -> [u8; 6] {
-    // FNV-1a: tiny, deterministic, no dependency.
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in name.bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    let b = h.to_be_bytes();
-    [0x02, b[1], b[2], b[3], b[4], b[5]]
-}
 
 // ════════════════════════════════════════════════════════════════════════════
 // DeviceState — the SANS-IO device
@@ -1898,93 +1708,8 @@ fn serve(
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// PortMapTransport
-// ════════════════════════════════════════════════════════════════════════════
-
-/// Wraps a transport and rewrites (address, default port) to the port a sim
-/// actually bound. Unmapped destinations pass through untouched — so a sim's
-/// ARC port, already advertised over "mDNS", needs no entry.
-pub struct PortMapTransport {
-    inner: Arc<dyn Transport>,
-    map: RwLock<HashMap<(IpAddr, u16), u16>>,
-}
-
-impl PortMapTransport {
-    pub fn new(inner: Arc<dyn Transport>) -> Self {
-        Self { inner, map: RwLock::new(HashMap::new()) }
-    }
-
-    /// Send `default_port` on `addr` to `actual_port` instead.
-    pub fn map(&self, addr: IpAddr, default_port: u16, actual_port: u16) {
-        self.map.write().unwrap_or_else(|p| p.into_inner()).insert((addr, default_port), actual_port);
-    }
-
-    /// Map every default port of `device`.
-    pub fn add(&self, device: &VirtualDevice) {
-        for (from, to) in device.port_map() {
-            self.map(device.address(), from, to);
-        }
-    }
-
-    /// Where a packet for `addr:port` really goes.
-    pub fn resolve(&self, addr: IpAddr, port: u16) -> u16 {
-        self.map.read().unwrap_or_else(|p| p.into_inner()).get(&(addr, port)).copied().unwrap_or(port)
-    }
-}
-
-impl Transport for PortMapTransport {
-    fn request(
-        &self,
-        addr: IpAddr,
-        port: u16,
-        transaction_id: u16,
-        packet: &[u8],
-        timeout: Duration,
-    ) -> Result<Vec<u8>, TransportError> {
-        self.inner.request(addr, self.resolve(addr, port), transaction_id, packet, timeout)
-    }
-
-    fn send(&self, addr: IpAddr, port: u16, packet: &[u8]) -> Result<(), TransportError> {
-        self.inner.send(addr, self.resolve(addr, port), packet)
-    }
-}
-
-/// Convenience for callers that want the socket address a sim answers ARC on.
-pub fn arc_endpoint(device: &VirtualDevice) -> SocketAddr {
-    SocketAddr::new(device.address(), device.arc_port())
-}
-
-// ════════════════════════════════════════════════════════════════════════════
 // Byte helpers (local on purpose — see "WHY ITS OWN ENCODERS")
 // ════════════════════════════════════════════════════════════════════════════
-
-/// An ARC reply: protocol, length, transaction, opcode, result, body.
-pub fn arc_reply(protocol_id: u16, txn: u16, opcode: u16, result: u16, body: &[u8]) -> Vec<u8> {
-    let mut p = Vec::with_capacity(HEADER + body.len());
-    put16(&mut p, protocol_id);
-    put16(&mut p, (HEADER + body.len()) as u16);
-    put16(&mut p, txn);
-    put16(&mut p, opcode);
-    put16(&mut p, result);
-    p.extend_from_slice(body);
-    p
-}
-
-/// Page window: channels `from..to` (0-based) starting at 1-based `start`,
-/// at most `per_page`, and whether more follow.
-fn window(start: u16, total: usize, per_page: usize) -> (usize, usize, bool) {
-    let from = usize::from(start.max(1)) - 1;
-    if from >= total {
-        return (0, 0, false);
-    }
-    let to = (from + per_page).min(total);
-    (from, to, to < total)
-}
-
-/// Starting and ending channel from a channel query: [0,0,0,1,start,end] at 8.
-fn page_query(data: &[u8]) -> (u16, u16) {
-    (rd16(data, 12).unwrap_or(1).max(1), rd16(data, 14).unwrap_or(0))
-}
 
 fn valid_device_name(name: &str) -> bool {
     !name.starts_with('-')
@@ -2004,65 +1729,10 @@ fn property_directory_body() -> Vec<u8> {
     b
 }
 
-/// `08 02 port ipv4` — the endpoint descriptor every flow capture carries
-/// (0.0.0.0 when the sim has no address yet).
-fn endpoint8(address: Option<Ipv4Addr>, port: u16) -> [u8; 8] {
-    let ip = address.unwrap_or(Ipv4Addr::UNSPECIFIED).octets();
-    let p = port.to_be_bytes();
-    [8, 2, p[0], p[1], ip[0], ip[1], ip[2], ip[3]]
-}
-
-fn z(s: &str) -> Vec<u8> {
-    let mut v = s.as_bytes().to_vec();
-    v.push(0);
-    v
-}
-fn rd16(d: &[u8], at: usize) -> Option<u16> {
-    d.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]))
-}
-fn rd32(d: &[u8], at: usize) -> Option<u32> {
-    d.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-}
-fn put16(v: &mut Vec<u8>, x: u16) {
-    v.extend_from_slice(&x.to_be_bytes());
-}
-fn put32(v: &mut Vec<u8>, x: u32) {
-    v.extend_from_slice(&x.to_be_bytes());
-}
-fn set16(v: &mut [u8], at: usize, x: u16) {
-    v[at..at + 2].copy_from_slice(&x.to_be_bytes());
-}
-/// NUL-terminated string at `at`; `None` if `at` is 0 or out of range.
-fn cstr(d: &[u8], at: usize) -> Option<String> {
-    if at == 0 || at >= d.len() {
-        return None;
-    }
-    let end = d[at..].iter().position(|b| *b == 0).map(|p| at + p).unwrap_or(d.len());
-    Some(String::from_utf8_lossy(&d[at..end]).into_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn req(pid: u16, txn: u16, opcode: u16, payload: &[u8]) -> Vec<u8> {
-        let mut p = Vec::new();
-        put16(&mut p, pid);
-        put16(&mut p, (8 + payload.len()) as u16);
-        put16(&mut p, txn);
-        put16(&mut p, opcode);
-        p.extend_from_slice(payload);
-        p
-    }
-
-    fn page(start: u16) -> [u8; 8] {
-        let s = start.to_be_bytes();
-        [0, 0, 0, 1, s[0], s[1], 0, 0]
-    }
-
-    fn state(tx: u16, rx: u16) -> DeviceState {
-        DeviceState::new(&VirtualDeviceConfig::new("Sim-A", tx, rx))
-    }
+    use super::test_support::*;
 
     /// Upstream `build_device_name(0x1234)` bytes; reply must echo the id and
     /// carry the NUL-terminated name, with a length field that agrees.
@@ -2183,20 +1853,6 @@ mod tests {
         assert_eq!(rd32(&settings, ptr), Some(2_000_000));
     }
 
-    fn settings_req(seq: u16, suffix: u8, tail: &[u8]) -> Vec<u8> {
-        let mut body = vec![0, 0, b'R', b'T', 0, 0, 0, 0, 0, 0];
-        body.extend_from_slice(b"Audinate");
-        body.push(0x07);
-        body.push(suffix);
-        body.extend_from_slice(tail);
-        let mut p = Vec::new();
-        put16(&mut p, PROTOCOL_SETTINGS);
-        put16(&mut p, (6 + body.len()) as u16);
-        put16(&mut p, seq);
-        p.extend(body);
-        p
-    }
-
     /// Upstream `build_set_sample_rate(96000)` / `build_identify`.
     #[test]
     fn sample_rate_and_identify_over_settings() {
@@ -2241,57 +1897,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_virtual_device_answers_over_loopback_and_the_port_map_routes_to_it() {
-        let dev = VirtualDevice::start(VirtualDeviceConfig::new("Loop", 2, 2)).expect("bind loopback");
-        let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
-        sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        sock.send_to(&req(PROTOCOL_ARC, 0x0101, OP_DEVICE_NAME, &[0, 0]), arc_endpoint(&dev)).unwrap();
-        let mut buf = [0u8; 512];
-        let (n, from) = sock.recv_from(&mut buf).unwrap();
-        assert_eq!(from.ip(), dev.address());
-        assert_eq!(&buf[10..n], b"Loop\0");
-
-        let map = PortMapTransport::new(Arc::new(crate::transport::MockTransport::new()));
-        map.add(&dev);
-        assert_eq!(map.resolve(dev.address(), DEVICE_CONTROL_PORT), dev.control_port());
-        assert_eq!(map.resolve(dev.address(), 9999), 9999);
-        assert!(dev.advertisements().iter().any(|a| matches!(a,
-            Advertisement::Resolved { service, port, .. } if service == "arc" && *port == dev.arc_port())));
-        dev.stop();
-    }
-
     // ── Flows ──────────────────────────────────────────────────────────────
     // The sim's flow pages are checked with the PROTOCOL parsers (which are
     // pinned to upstream's captured bytes) — the two were written apart.
 
     use crate::protocol::flows::{self, FlowGeneration};
-
-    /// A desk routing Kick → rx 1 and 3, Snare → rx 2 from "Stage", and the
-    /// stage those routes were negotiated with.
-    fn routed_pair(modern: bool) -> (DeviceState, DeviceState) {
-        let mut desk = VirtualDeviceConfig::new("Desk", 2, 4)
-            .with_subscription(1, "Kick", "Stage")
-            .with_subscription(2, "Snare", "Stage")
-            .with_subscription(3, "Kick", "Stage")
-            .with_subscription(4, "01", "Desk"); // to itself: no network flow
-        let mut stage = VirtualDeviceConfig::new("Stage", 3, 0).with_tx_names(&["Kick", "Snare", "Hat"]);
-        if modern {
-            desk = desk.modern_flows();
-            stage = stage.modern_flows();
-        }
-        let mut desk = DeviceState::new(&desk);
-        desk.set_address(Ipv4Addr::new(127, 0, 0, 20));
-        let mut stage = DeviceState::new(&stage);
-        for op in std::mem::take(&mut desk.peer_ops) {
-            stage.apply_peer_op(&op);
-        }
-        (desk, stage)
-    }
-
-    fn ask(s: &mut DeviceState, r: crate::protocol::Request) -> Vec<u8> {
-        s.handle(&r.bytes).expect("an answer")
-    }
 
     #[test]
     fn legacy_flow_pages_carry_the_routes_on_both_ends() {

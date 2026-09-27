@@ -37,6 +37,12 @@ use super::{Page, ProtocolError, Request};
 use crate::model::{Channel, Subscription, SubscriptionStatus};
 use wire::{cstr_at, expect, frame, optional_cstr_at, r16, r32};
 
+// Shim (PLAN-3339.01): the shared helpers now live in `protocol::wire`;
+// `flows.rs` still names them through this module. PLAN-3342.01 deletes it.
+pub(super) use super::wire;
+pub(super) use super::wire::{envelope::is_modern, errors::malformed, records::modern_counts};
+use super::wire::{envelope::request_ids, strings::push_cstr};
+
 // ── Opcodes ────────────────────────────────────────────────────────────────
 pub const OPCODE_RX_CHANNELS: u16 = 0x3000;
 pub const OPCODE_SUBSCRIPTION_ADD: u16 = 0x3010;
@@ -369,10 +375,6 @@ pub(super) fn status_query(protocol_id: u16, txn: u16, opcode: u16, selector: u1
     Ok(frame(protocol_id, txn, opcode, &body))
 }
 
-pub(super) fn is_modern(protocol_id: u16) -> bool {
-    protocol_id == super::PROTOCOL_ARC_2809 || protocol_id == super::PROTOCOL_ARC_280F
-}
-
 /// Parse a modern receiver channel status page (0x3400 on 0x2809/0x280F).
 /// Body: 6 reserved, capacity u8, count u8, then a pointer table at datagram
 /// offset 18 → records of type 0x141C/0x161C (56 B) or 0x161E (60 B).
@@ -450,13 +452,6 @@ pub fn parse_rx_channel_status_2809(bytes: &[u8], rx_device: &str) -> Result<Pag
     }
     wire::no_overlap(ranges)?;
     Ok(Page { items, more })
-}
-
-pub(super) fn modern_counts(bytes: &[u8]) -> Result<(u8, u8), ProtocolError> {
-    match (bytes.get(HEADER + 6), bytes.get(HEADER + 7)) {
-        (Some(c), Some(n)) => Ok((*c, *n)),
-        _ => Err(ProtocolError::Truncated { needed: HEADER + 8, got: bytes.len() }),
-    }
 }
 
 // ── Routing ────────────────────────────────────────────────────────────────
@@ -678,17 +673,6 @@ pub fn parse_unsubscribe_request(bytes: &[u8]) -> Result<Vec<u16>, ProtocolError
         .collect()
 }
 
-/// Validate an 8-byte request header (no result code) → (protocol, opcode).
-fn request_ids(bytes: &[u8]) -> Result<(u16, u16), ProtocolError> {
-    let (Some(protocol_id), Some(len), Some(opcode)) = (r16(bytes, 0), r16(bytes, 2), r16(bytes, 6)) else {
-        return Err(ProtocolError::Truncated { needed: 8, got: bytes.len() });
-    };
-    if usize::from(len) != bytes.len() {
-        return Err(ProtocolError::BadLength);
-    }
-    Ok((protocol_id, opcode))
-}
-
 /// A bodiless reply to `request` with `result_code` — the virtual device's
 /// answer to subscribe / unsubscribe / flow mutations. `None` if `request`
 /// has no readable header.
@@ -751,138 +735,6 @@ pub fn encode_rx_channels_body(entries: &[RxEntry], sample_rate: u32, encoding: 
 pub fn encode_rx_channels_reply(txn: u16, entries: &[RxEntry], more: bool, sample_rate: u32, encoding: u8) -> Vec<u8> {
     let result = if more { super::RESULT_MORE_PAGES } else { super::RESULT_SUCCESS };
     wire::reply(super::PROTOCOL_ARC, txn, OPCODE_RX_CHANNELS, result, &encode_rx_channels_body(entries, sample_rate, encoding))
-}
-
-fn push_cstr(buf: &mut Vec<u8>, s: &str) {
-    buf.extend_from_slice(s.as_bytes());
-    buf.push(0);
-}
-
-pub(super) fn malformed(why: &str) -> ProtocolError {
-    ProtocolError::Malformed(why.to_owned())
-}
-
-/// Private wire helpers, shared with `flows`. INTEGRATION NOTE: these
-/// overlap `protocol::bytes` / `protocol::arc` (Agent 1), which did not exist
-/// when this was written; they can be swapped for those without changing
-/// any public signature here.
-pub(super) mod wire {
-    use super::super::{ProtocolError, Request, DEVICE_ARC_PORT};
-    use super::malformed;
-
-    pub fn r16(b: &[u8], off: usize) -> Option<u16> {
-        let s = b.get(off..off.checked_add(2)?)?;
-        Some(u16::from_be_bytes([s[0], s[1]]))
-    }
-
-    pub fn r32(b: &[u8], off: usize) -> Option<u32> {
-        let s = b.get(off..off.checked_add(4)?)?;
-        Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
-    }
-
-    /// An ARC request: protocol, total length, transaction, opcode, body.
-    pub fn frame(protocol_id: u16, txn: u16, opcode: u16, body: &[u8]) -> Request {
-        let mut bytes = Vec::with_capacity(8 + body.len());
-        bytes.extend_from_slice(&protocol_id.to_be_bytes());
-        bytes.extend_from_slice(&((8 + body.len()).min(usize::from(u16::MAX)) as u16).to_be_bytes());
-        bytes.extend_from_slice(&txn.to_be_bytes());
-        bytes.extend_from_slice(&opcode.to_be_bytes());
-        bytes.extend_from_slice(body);
-        Request { port: DEVICE_ARC_PORT, protocol_id, opcode, transaction_id: txn, bytes }
-    }
-
-    /// An ARC reply: request header + result code + body.
-    pub fn reply(protocol_id: u16, txn: u16, opcode: u16, result_code: u16, body: &[u8]) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(10 + body.len());
-        bytes.extend_from_slice(&protocol_id.to_be_bytes());
-        bytes.extend_from_slice(&((10 + body.len()).min(usize::from(u16::MAX)) as u16).to_be_bytes());
-        bytes.extend_from_slice(&txn.to_be_bytes());
-        bytes.extend_from_slice(&opcode.to_be_bytes());
-        bytes.extend_from_slice(&result_code.to_be_bytes());
-        bytes.extend_from_slice(body);
-        bytes
-    }
-
-    pub struct Env<'a> {
-        pub protocol_id: u16,
-        pub opcode: u16,
-        pub result_code: u16,
-        pub body: &'a [u8],
-    }
-
-    pub fn envelope(b: &[u8]) -> Result<Env<'_>, ProtocolError> {
-        if b.len() < 10 {
-            return Err(ProtocolError::Truncated { needed: 10, got: b.len() });
-        }
-        if r16(b, 2).map(usize::from) != Some(b.len()) {
-            return Err(ProtocolError::BadLength);
-        }
-        Ok(Env {
-            protocol_id: r16(b, 0).unwrap_or(0),
-            opcode: r16(b, 6).unwrap_or(0),
-            result_code: r16(b, 8).unwrap_or(0),
-            body: &b[10..],
-        })
-    }
-
-    pub fn is_arc(protocol_id: u16) -> bool {
-        use super::super::*;
-        [PROTOCOL_ARC, PROTOCOL_ARC_2729, PROTOCOL_ARC_2801, PROTOCOL_ARC_2809, PROTOCOL_ARC_280F].contains(&protocol_id)
-    }
-
-    /// Envelope + (protocol, opcode) in `accepted` + a success/more result.
-    pub fn expect<'a>(b: &'a [u8], accepted: &[(u16, u16)]) -> Result<Env<'a>, ProtocolError> {
-        let env = envelope(b)?;
-        if !accepted.contains(&(env.protocol_id, env.opcode)) {
-            return Err(ProtocolError::Unexpected { protocol_id: env.protocol_id, opcode: env.opcode });
-        }
-        match env.result_code {
-            super::super::RESULT_SUCCESS | super::super::RESULT_MORE_PAGES => Ok(env),
-            code => Err(ProtocolError::Rejected { code }),
-        }
-    }
-
-    /// A NUL-terminated string at absolute pointer `ptr`, which must lie at
-    /// or beyond `min` (past the fixed records) — bounded, lossy UTF-8.
-    pub fn cstr_at(b: &[u8], ptr: u16, min: usize) -> Result<String, ProtocolError> {
-        let at = usize::from(ptr);
-        if ptr == 0 || at < min || at >= b.len() {
-            return Err(malformed("string pointer out of range"));
-        }
-        let len = b[at..].iter().position(|c| *c == 0).ok_or_else(|| malformed("unterminated string"))?;
-        Ok(String::from_utf8_lossy(&b[at..at + len]).into_owned())
-    }
-
-    /// `cstr_at`, except a zero pointer means "absent".
-    pub fn optional_cstr_at(b: &[u8], ptr: u16, min: usize) -> Result<Option<String>, ProtocolError> {
-        if ptr == 0 { Ok(None) } else { cstr_at(b, ptr, min).map(Some) }
-    }
-
-    /// `count` u16 record pointers at `table`; each past the table, distinct.
-    pub fn pointer_table(b: &[u8], table: usize, count: u8) -> Result<Vec<u16>, ProtocolError> {
-        let end = table + 2 * usize::from(count);
-        if b.len() < end {
-            return Err(ProtocolError::Truncated { needed: end, got: b.len() });
-        }
-        let mut out: Vec<u16> = Vec::with_capacity(usize::from(count));
-        for i in 0..usize::from(count) {
-            let p = r16(b, table + 2 * i).unwrap_or(0);
-            if usize::from(p) < end || out.contains(&p) {
-                return Err(malformed("record pointer out of range or repeated"));
-            }
-            out.push(p);
-        }
-        Ok(out)
-    }
-
-    /// Records (start, end) must not overlap one another.
-    pub fn no_overlap(mut ranges: Vec<(usize, usize)>) -> Result<(), ProtocolError> {
-        ranges.sort_unstable();
-        if ranges.windows(2).any(|w| w[0].1 > w[1].0) {
-            return Err(malformed("records overlap"));
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]

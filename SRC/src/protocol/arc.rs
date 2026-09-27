@@ -61,10 +61,19 @@
 //! come from that project's `tests/fixtures/` and `responses/tests/`.
 
 use super::bytes::{put_u16, put_u32, read_cstr_strict, read_u16, read_u32, read_u8};
+use super::wire::envelope::expect_family as expect;
+use super::wire::errors::{malformed, truncated};
+use super::wire::format::{CHANNEL_FORMAT_SIZE, encode_channel_format};
+use super::wire::paging::{channel_query_body, page_start};
+use super::wire::strings::cstr_after_strict as string_after;
 use super::{
-    DEVICE_ARC_PORT, PROTOCOL_ARC, PROTOCOL_ARC_2729, PROTOCOL_ARC_2801, PROTOCOL_ARC_2809, PROTOCOL_ARC_280F,
-    Page, ProtocolError, RESULT_MORE_PAGES, RESULT_REQUEST, RESULT_SUCCESS, Request,
+    PROTOCOL_ARC, PROTOCOL_ARC_2729, PROTOCOL_ARC_2801, PROTOCOL_ARC_2809, PROTOCOL_ARC_280F, Page, ProtocolError,
+    RESULT_MORE_PAGES, Request,
 };
+
+pub use super::wire::envelope::{Envelope, HEADER_SIZE, build, check, encode_reply, envelope, is_arc_protocol};
+pub use super::wire::envelope::is_modern as is_modern_arc_protocol;
+pub use super::wire::names::{NAME_MAX_LENGTH, validate_channel_name, validate_device_name};
 use crate::model::{Channel, DeviceSettings, Direction};
 use std::collections::HashSet;
 
@@ -83,32 +92,16 @@ pub const OPCODE_RX_CHANNEL_NAME_SET: u16 = 0x3001;
 pub const OPCODE_RX_CHANNEL_NAME_SET_MODERN: u16 = 0x3401;
 
 // ── Sizes and limits ───────────────────────────────────────────────────────
-pub const HEADER_SIZE: usize = 10;
-/// Dante device and channel names: at most 31 characters on the wire.
-pub const NAME_MAX_LENGTH: usize = 31;
 pub const TX_CHANNELS_PER_PAGE: u16 = 32;
 const BODY_HEADER_SIZE: usize = 2;
 const TX_RECORD_SIZE: usize = 8;
 const TX_NAME_RECORD_SIZE: usize = 6;
-const CHANNEL_METADATA_SIZE: usize = 16;
 
 // ── Protocol id families (exactly the reference's lists) ───────────────────
 pub const COMMON_ARC_PROTOCOL_IDS: [u16; 3] = [PROTOCOL_ARC, PROTOCOL_ARC_2729, PROTOCOL_ARC_2809];
 pub const DEVICE_SETTINGS_ARC_PROTOCOL_IDS: [u16; 4] =
     [PROTOCOL_ARC, PROTOCOL_ARC_2729, PROTOCOL_ARC_2801, PROTOCOL_ARC_2809];
 pub const MODERN_ARC_PROTOCOL_IDS: [u16; 2] = [PROTOCOL_ARC_2809, PROTOCOL_ARC_280F];
-
-/// Any protocol id this crate treats as ARC.
-pub fn is_arc_protocol(protocol_id: u16) -> bool {
-    matches!(
-        protocol_id,
-        PROTOCOL_ARC | PROTOCOL_ARC_2729 | PROTOCOL_ARC_2801 | PROTOCOL_ARC_2809 | PROTOCOL_ARC_280F
-    )
-}
-
-pub fn is_modern_arc_protocol(protocol_id: u16) -> bool {
-    MODERN_ARC_PROTOCOL_IDS.contains(&protocol_id)
-}
 
 // ── Settings property ids (0x8000 bit = value is behind a pointer) ─────────
 pub const SETTING_SAMPLE_RATE: u16 = 0x8020;
@@ -127,147 +120,12 @@ const LATENCY_SET_PREAMBLE: [u8; 22] = [
     0x83, 0x02, 0x83, 0x06,
 ];
 
-fn malformed(why: impl Into<String>) -> ProtocolError {
-    ProtocolError::Malformed(why.into())
-}
-
-fn truncated(needed: usize, got: usize) -> ProtocolError {
-    ProtocolError::Truncated { needed, got }
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// Envelope
-// ═══════════════════════════════════════════════════════════════════════════
-
-/// The ten-byte header of any ARC datagram, and what follows it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Envelope<'a> {
-    pub protocol_id: u16,
-    pub length: u16,
-    pub transaction_id: u16,
-    pub opcode: u16,
-    /// `RESULT_REQUEST` (0) on a request; the device's verdict on a reply.
-    pub result_code: u16,
-    /// Everything after the header.
-    pub body: &'a [u8],
-}
-
-/// Split a datagram into header + body. Checks size and the length field
-/// only — no opinion yet on protocol, opcode or result.
-pub fn envelope(data: &[u8]) -> Result<Envelope<'_>, ProtocolError> {
-    if data.len() < HEADER_SIZE {
-        return Err(truncated(HEADER_SIZE, data.len()));
-    }
-    let word = |off| read_u16(data, off).ok_or(truncated(HEADER_SIZE, data.len()));
-    let length = word(2)?;
-    if usize::from(length) != data.len() {
-        return Err(ProtocolError::BadLength);
-    }
-    Ok(Envelope {
-        protocol_id: word(0)?,
-        length,
-        transaction_id: word(4)?,
-        opcode: word(6)?,
-        result_code: word(8)?,
-        body: &data[HEADER_SIZE..],
-    })
-}
-
-/// A reply to `opcode`, and the device said yes. `RESULT_MORE_PAGES` is a yes.
-/// Wrong family/opcode → `Unexpected`; any other result → `Rejected`.
-pub fn check(data: &[u8], opcode: u16) -> Result<Envelope<'_>, ProtocolError> {
-    let env = envelope(data)?;
-    if !is_arc_protocol(env.protocol_id) || env.opcode != opcode {
-        return Err(ProtocolError::Unexpected { protocol_id: env.protocol_id, opcode: env.opcode });
-    }
-    match env.result_code {
-        RESULT_SUCCESS | RESULT_MORE_PAGES => Ok(env),
-        code => Err(ProtocolError::Rejected { code }),
-    }
-}
-
-/// [`check`], plus the reply must be in one of the families the reference has
-/// seen carry this structure.
-fn expect<'a>(data: &'a [u8], opcode: u16, families: &[u16]) -> Result<Envelope<'a>, ProtocolError> {
-    let env = check(data, opcode)?;
-    if !families.contains(&env.protocol_id) {
-        return Err(ProtocolError::Unexpected { protocol_id: env.protocol_id, opcode: env.opcode });
-    }
-    Ok(env)
-}
-
-fn frame(protocol_id: u16, txn: u16, opcode: u16, result_code: u16, body: &[u8]) -> Vec<u8> {
-    // The length field is 16 bits. Every body this module builds is a few
-    // dozen bytes; a caller handing `build`/`encode_reply` more than 64 KiB
-    // gets the body clipped so the datagram stays self-consistent rather
-    // than a length field that lies.
-    let body = &body[..body.len().min(usize::from(u16::MAX) - HEADER_SIZE)];
-    let length = (HEADER_SIZE + body.len()) as u16;
-    let mut out = Vec::with_capacity(usize::from(length));
-    put_u16(&mut out, protocol_id);
-    put_u16(&mut out, length);
-    put_u16(&mut out, txn);
-    put_u16(&mut out, opcode);
-    put_u16(&mut out, result_code);
-    out.extend_from_slice(body);
-    out
-}
-
-/// A request datagram for the device's ARC port. `body` is what follows the
-/// ten-byte header (the result word is written as `RESULT_REQUEST`).
-pub fn build(protocol_id: u16, txn: u16, opcode: u16, body: &[u8]) -> Request {
-    Request {
-        port: DEVICE_ARC_PORT,
-        protocol_id,
-        opcode,
-        transaction_id: txn,
-        bytes: frame(protocol_id, txn, opcode, RESULT_REQUEST, body),
-    }
-}
-
-/// A reply datagram — what a device (the simulator) sends back.
-pub fn encode_reply(protocol_id: u16, txn: u16, opcode: u16, result_code: u16, body: &[u8]) -> Vec<u8> {
-    frame(protocol_id, txn, opcode, result_code, body)
-}
-
 fn legacy_or_2809(protocol_id: u16) -> Result<(), ProtocolError> {
     if matches!(protocol_id, PROTOCOL_ARC | PROTOCOL_ARC_2809) {
         Ok(())
     } else {
         Err(malformed(format!("protocol 0x{protocol_id:04X} does not support this query")))
     }
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// Name rules
-// ═══════════════════════════════════════════════════════════════════════════
-
-fn validate_name(name: &str, what: &str, extra: &[char]) -> Result<(), ProtocolError> {
-    if name.chars().count() > NAME_MAX_LENGTH {
-        return Err(malformed(format!("{what} exceeds {NAME_MAX_LENGTH} characters")));
-    }
-    if name.is_empty() {
-        return Err(malformed(format!("{what} is empty")));
-    }
-    if name.starts_with('-') || name.ends_with('-') || (extra.contains(&':') && (name.starts_with(':') || name.ends_with(':'))) {
-        return Err(malformed(format!("{what} cannot begin or end with a hyphen or colon")));
-    }
-    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || extra.contains(&c)) {
-        return Err(malformed(format!("{what} contains unsupported characters")));
-    }
-    Ok(())
-}
-
-/// Device names: 1–31 of `A-Z a-z 0-9 -`, no leading/trailing hyphen (the
-/// mDNS-safe set Dante enforces).
-pub fn validate_device_name(name: &str) -> Result<(), ProtocolError> {
-    validate_name(name, "device name", &[])
-}
-
-/// Channel labels: as device names, plus `:` and `_` (never at the edges for
-/// `:`), which controllers use for `mix:left`-style labels.
-pub fn validate_channel_name(name: &str) -> Result<(), ProtocolError> {
-    validate_name(name, "channel name", &[':', '_'])
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -622,27 +480,14 @@ fn latency_body(ns: u32) -> Vec<u8> {
 // TX channels (0x2000) and TX channel names (0x2010)
 // ═══════════════════════════════════════════════════════════════════════════
 
-fn page_start(page: u16) -> u16 {
-    page.saturating_mul(TX_CHANNELS_PER_PAGE).saturating_add(1)
-}
-
-/// Channel query body: `[0x0001, first, last]` (last 0 = "to the page end").
-fn channel_query_body(first: u16, last: u16) -> Vec<u8> {
-    let mut body = Vec::with_capacity(6);
-    put_u16(&mut body, 1);
-    put_u16(&mut body, first);
-    put_u16(&mut body, last);
-    body
-}
-
 /// TX channels `page*32+1 ..= page*32+32`.
 pub fn request_tx_channels(txn: u16, page: u16) -> Request {
-    build(PROTOCOL_ARC, txn, OPCODE_TX_CHANNELS, &channel_query_body(page_start(page), 0))
+    build(PROTOCOL_ARC, txn, OPCODE_TX_CHANNELS, &channel_query_body(page_start(page, TX_CHANNELS_PER_PAGE), 0))
 }
 
 /// Friendly (user-assigned) TX names for one page of 32 channels.
 pub fn request_tx_channel_names(txn: u16, page: u16) -> Request {
-    let first = page_start(page);
+    let first = page_start(page, TX_CHANNELS_PER_PAGE);
     build(
         PROTOCOL_ARC,
         txn,
@@ -671,13 +516,6 @@ struct TxRecord {
     number: u16,
     metadata_ptr: usize,
     name: String,
-}
-
-fn string_after(data: &[u8], ptr: usize, min: usize) -> Result<String, ProtocolError> {
-    if ptr < min {
-        return Err(malformed(format!("string pointer 0x{ptr:04X} points into the record table")));
-    }
-    read_cstr_strict(data, ptr).ok_or_else(|| malformed(format!("string at 0x{ptr:04X} is unterminated or not UTF-8")))
 }
 
 fn expected_number(start: u16, index: usize) -> Result<u16, ProtocolError> {
@@ -780,7 +618,7 @@ fn tx_records(data: &[u8], env: &Envelope<'_>) -> Result<Vec<TxRecord>, Protocol
     }
     let records_end = BODY_HEADER_SIZE + count * TX_RECORD_SIZE;
     let primary_meta = HEADER_SIZE + records_end;
-    let meta_end = primary_meta + CHANNEL_METADATA_SIZE;
+    let meta_end = primary_meta + CHANNEL_FORMAT_SIZE;
     if data.len() < meta_end {
         return Err(truncated(meta_end, got));
     }
@@ -793,10 +631,10 @@ fn tx_records(data: &[u8], env: &Envelope<'_>) -> Result<Vec<TxRecord>, Protocol
             return Err(malformed("TX channel numbers are not contiguous"));
         }
         let meta = usize::from(word(r, 4));
-        if data.len() < meta + CHANNEL_METADATA_SIZE {
+        if data.len() < meta + CHANNEL_FORMAT_SIZE {
             return Err(malformed("TX metadata pointer runs off the datagram"));
         }
-        let name = string_after(data, usize::from(word(r, 6)), meta + CHANNEL_METADATA_SIZE)?;
+        let name = string_after(data, usize::from(word(r, 6)), meta + CHANNEL_FORMAT_SIZE)?;
         if meta != primary_meta {
             primary_ended = true;
             continue;
@@ -815,7 +653,7 @@ fn tx_records(data: &[u8], env: &Envelope<'_>) -> Result<Vec<TxRecord>, Protocol
 /// `(sample_rate, encoding)` from a 16-byte channel metadata block: rate u32
 /// at 0, current PCM bit depth u16 at 6. Zero / non-PCM values are `None`.
 fn channel_metadata(data: &[u8], ptr: usize) -> (Option<u32>, Option<u8>) {
-    if ptr < HEADER_SIZE || data.len() < ptr.saturating_add(CHANNEL_METADATA_SIZE) {
+    if ptr < HEADER_SIZE || data.len() < ptr.saturating_add(CHANNEL_FORMAT_SIZE) {
         return (None, None);
     }
     let rate = read_u32(data, ptr).filter(|&r| r != 0);
@@ -852,7 +690,7 @@ pub fn encode_tx_channels_body(channels: &[Channel]) -> Vec<u8> {
     let meta_ptr = HEADER_SIZE + BODY_HEADER_SIZE + n * TX_RECORD_SIZE;
     let mut body = vec![n as u8, n as u8];
     let mut heap = Vec::new();
-    let names_base = meta_ptr + CHANNEL_METADATA_SIZE;
+    let names_base = meta_ptr + CHANNEL_FORMAT_SIZE;
     for c in channels {
         put_u16(&mut body, c.number);
         put_u16(&mut body, 0x0107);
@@ -863,15 +701,7 @@ pub fn encode_tx_channels_body(channels: &[Channel]) -> Vec<u8> {
     }
     let rate = channels[0].sample_rate.unwrap_or(48_000);
     let enc = u16::from(channels[0].encoding.unwrap_or(24));
-    let bitmap = match enc {
-        16 => 0x0002,
-        32 => 0x0008,
-        _ => 0x0004,
-    };
-    put_u32(&mut body, rate);
-    for w in [0x0101, enc, 0x0400, enc, enc, bitmap] {
-        put_u16(&mut body, w);
-    }
+    body.extend_from_slice(&encode_channel_format(rate, enc));
     body.extend_from_slice(&heap);
     body
 }
@@ -1152,54 +982,8 @@ mod tests {
     //! `core_commands_golden.json` / `commands/tests.rs`. Parsers here and the
     //! simulator's encoders must both agree with them.
     use super::*;
-
-    fn hex(s: &str) -> Vec<u8> {
-        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
-    }
-
-    fn fix_length(mut d: Vec<u8>) -> Vec<u8> {
-        if d.len() >= 4 {
-            let n = d.len() as u16;
-            d[2..4].copy_from_slice(&n.to_be_bytes());
-        }
-        d
-    }
-
-    /// Every prefix of `full`, both as-cut (length field lies) and with the
-    /// length field repaired (a well-formed but short datagram), must be an
-    /// `Err` — and nothing may panic.
-    fn assert_truncations_fail<T: std::fmt::Debug>(full: &[u8], parse: impl Fn(&[u8]) -> Result<T, ProtocolError>) {
-        for len in 0..full.len() {
-            assert!(parse(&full[..len]).is_err(), "as-cut prefix of {len} bytes parsed");
-            let repaired = fix_length(full[..len].to_vec());
-            let _ = parse(&repaired); // must not panic; may legitimately parse an empty shape
-        }
-    }
-
-    /// Deterministic hostile bytes (the reference's generator) plus random
-    /// mutations of a valid packet: never a panic.
-    fn assert_garbage_never_panics<T>(valid: &[u8], parse: impl Fn(&[u8]) -> Result<T, ProtocolError>) {
-        for length in 0..512usize {
-            let data: Vec<u8> = (0..length).map(|i| ((i * 31 + length * 47) & 0xFF) as u8).collect();
-            assert!(parse(&data).is_err(), "hostile length {length} parsed");
-        }
-        let mut seed = 0x2545_F491_4F6C_DD1Du64;
-        for _ in 0..4000 {
-            let mut d = valid.to_vec();
-            for _ in 0..3 {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                if d.is_empty() {
-                    break;
-                }
-                let at = (seed as usize) % d.len();
-                d[at] = (seed >> 32) as u8;
-            }
-            let _ = parse(&d);
-            let _ = parse(&fix_length(d));
-        }
-    }
+    use super::super::wire::test_support::{assert_garbage_never_panics, assert_truncations_fail, fix_length, hex};
+    use super::super::{DEVICE_ARC_PORT, RESULT_REQUEST, RESULT_SUCCESS};
 
     /// Captured bytes — netaudio tests/fixtures (public domain).
     const DEVICE_INFO_AVIO_AES3: &str = concat!(

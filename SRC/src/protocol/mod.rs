@@ -29,6 +29,7 @@ pub mod flows;
 pub mod heartbeat;
 pub mod metering;
 pub mod subscription;
+pub(crate) mod wire;
 
 use std::sync::atomic::{AtomicU16, Ordering};
 

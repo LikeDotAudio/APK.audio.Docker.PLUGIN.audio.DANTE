@@ -44,169 +44,34 @@
 //! Every test below uses bytes captured from real devices by that project.
 
 mod consts;
+mod encode;
 mod envelope;
 mod health;
 mod identity;
+mod interface_statistics;
 mod parse;
 mod presence;
 mod records;
 mod values;
+#[cfg(test)]
+mod fixtures;
 
 pub use consts::*;
+pub use encode::encode_heartbeat;
 pub use envelope::{Record, records};
 pub use identity::mac_from_eui64;
+pub use interface_statistics::parse_interface_statistics;
 pub use parse::parse_heartbeat;
 pub use presence::SignalPresence;
 pub use values::{FlowHealth, Heartbeat, InterfaceTraffic};
 
-use super::ProtocolError;
-use super::bytes::{read_u16, read_u32};
-
-// ── conmon 0x0040 interface statistics ────────────────────────────────────
-
-/// Decode the conmon interface-statistics status (message type `0x0040`):
-/// one [`InterfaceTraffic`] per interface group, taken from the group's
-/// first record whose discriminator's high half is zero (the "selected"
-/// record — the others describe switch ports). Groups with no such record
-/// are left out; `index` keeps the group's position.
-pub fn parse_interface_statistics(data: &[u8]) -> Result<Vec<InterfaceTraffic>, ProtocolError> {
-    const BODY: usize = 0x18;
-    const MIN_RECORD: usize = 24;
-    let bad = |why: &str| ProtocolError::Malformed(format!("interface statistics: {why}"));
-    if data.len() < 28 {
-        return Err(ProtocolError::Truncated { needed: 28, got: data.len() });
-    }
-    let protocol = read_u16(data, 0).unwrap_or(0);
-    let msg = read_u16(data, 26).unwrap_or(0);
-    if protocol != 0xFFFF || data.get(16..24) != Some(b"Audinate".as_slice()) || msg != CONMON_INTERFACE_STATISTICS {
-        return Err(ProtocolError::Unexpected { protocol_id: protocol, opcode: msg });
-    }
-    if read_u16(data, 2).map(usize::from) != Some(data.len()) {
-        return Err(ProtocolError::BadLength);
-    }
-    let body = &data[BODY..];
-    let groups = read_u16(body, 8).ok_or_else(|| bad("no group count"))?;
-    if groups == 0 {
-        return Err(bad("zero interface groups"));
-    }
-    let ptrs_end = 10 + usize::from(groups) * 2;
-    let outer_end = ptrs_end + 2;
-    if outer_end > body.len() {
-        return Err(bad("group table overruns the message"));
-    }
-    let header_at = usize::from(read_u16(body, ptrs_end).ok_or_else(|| bad("no header pointer"))?);
-    if header_at < outer_end || header_at >= body.len() {
-        return Err(bad("header pointer out of range"));
-    }
-    // Every structural start, so each record ends where the next thing begins.
-    let mut starts = vec![header_at, body.len()];
-    let mut group_records: Vec<Vec<usize>> = Vec::with_capacity(usize::from(groups));
-    for g in 0..usize::from(groups) {
-        let gp = usize::from(read_u16(body, 10 + g * 2).ok_or_else(|| bad("group pointer"))?);
-        if gp < outer_end || starts.contains(&gp) {
-            return Err(bad("group pointer out of range or repeated"));
-        }
-        let n = usize::from(read_u16(body, gp).ok_or_else(|| bad("group overruns"))?);
-        if gp + 2 + n * 2 > body.len() {
-            return Err(bad("record table overruns"));
-        }
-        starts.push(gp);
-        let mut recs = Vec::with_capacity(n);
-        for k in 0..n {
-            let rp = usize::from(read_u16(body, gp + 2 + k * 2).ok_or_else(|| bad("record pointer"))?);
-            if rp < outer_end || rp + MIN_RECORD > body.len() {
-                return Err(bad("record pointer out of range"));
-            }
-            recs.push(rp);
-        }
-        group_records.push(recs);
-    }
-    for recs in &group_records {
-        starts.extend(recs.iter().copied());
-    }
-    starts.sort_unstable();
-    starts.dedup();
-    let mut out = Vec::new();
-    for (g, recs) in group_records.iter().enumerate() {
-        let selected = recs.iter().find_map(|&rp| {
-            let end = starts.iter().copied().find(|s| *s > rp)?;
-            let r = body.get(rp..end)?;
-            if r.len() < MIN_RECORD || read_u32(r, 16)? & 0xFFFF_0000 != 0 {
-                return None;
-            }
-            Some(InterfaceTraffic {
-                index: g as u16,
-                tx_bits_per_second: u64::from(read_u32(r, 0)?) * 8,
-                rx_bits_per_second: u64::from(read_u32(r, 4)?) * 8,
-                tx_errors: read_u32(r, 8)?,
-                rx_errors: read_u32(r, 12)?,
-                speed_mbps: Some(read_u32(r, 20)?),
-            })
-        });
-        out.extend(selected);
-    }
-    Ok(out)
-}
-
-// ── encoder for the simulator ─────────────────────────────────────────────
-
-/// Build a heartbeat carrying a clock-offset record and (when any channels
-/// are given) a signal-presence record — the two records the reference
-/// captures show on every AVIO heartbeat. Byte-compatible with
-/// [`parse_heartbeat`].
-pub fn encode_heartbeat(sequence: u16, eui64: [u8; 8], clock_offset_ppb: i32, tx_presence: &[u8], rx_presence: &[u8]) -> Vec<u8> {
-    let mut d = vec![0u8; HEARTBEAT_HEADER_SIZE];
-    d[0..2].copy_from_slice(&HEARTBEAT_PROTOCOL.to_be_bytes());
-    d[4..6].copy_from_slice(&sequence.to_be_bytes());
-    d[8..16].copy_from_slice(&eui64);
-    d[16..24].copy_from_slice(b"Audinate");
-    d[24..32].copy_from_slice(&[0x00, 0x08, 0x00, 0x01, 0x10, 0x00, 0x00, 0x00]);
-    // 0x8001: len 0x10, ext 4, payload 4, seq, 0, ppb
-    for w in [0x0010u16, RECORD_CLOCK_OFFSET, 4, 4, sequence, 0] {
-        d.extend_from_slice(&w.to_be_bytes());
-    }
-    d.extend_from_slice(&clock_offset_ppb.to_be_bytes());
-    let tx = &tx_presence[..tx_presence.len().min(1024)];
-    let rx = &rx_presence[..rx_presence.len().min(1024)];
-    if !tx.is_empty() || !rx.is_empty() {
-        let len = (0x18 + tx.len() + rx.len() + 3) & !3;
-        for w in [len as u16, RECORD_SIGNAL_PRESENCE, 4, (len - 12) as u16, sequence, 0, tx.len() as u16, 0, rx.len() as u16, 0, 0x18, 0] {
-            d.extend_from_slice(&w.to_be_bytes());
-        }
-        d.extend_from_slice(tx);
-        d.extend_from_slice(rx);
-        d.resize(HEARTBEAT_HEADER_SIZE + 0x10 + len, 0);
-    }
-    let n = d.len() as u16;
-    d[2..4].copy_from_slice(&n.to_be_bytes());
-    d
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::fixtures::*;
     use crate::model::Direction;
+    use crate::protocol::ProtocolError;
     use crate::protocol::wire::test_support::hex;
-
-    fn packet(records: &[u8]) -> Vec<u8> {
-        let mut d = vec![0u8; HEARTBEAT_HEADER_SIZE];
-        d[0..2].copy_from_slice(&HEARTBEAT_PROTOCOL.to_be_bytes());
-        d[2..4].copy_from_slice(&((HEARTBEAT_HEADER_SIZE + records.len()) as u16).to_be_bytes());
-        d[8..16].copy_from_slice(&hex("001dc1fffe50368b"));
-        d.extend_from_slice(records);
-        d
-    }
-
-    // Full captured heartbeats (upstream tests/fixtures/signal_presence/*.bin
-    // and heartbeat_connection_health/sequence-41132.json).
-    const AVIO_BLUETOOTH: &str = "fffe00b851520000001dc1fffe5279b6417564696e6174650008000110000000001c8001000400104dec0000ffff9c3f00000000000000000000000000248000000400044dec00000010000000010010000deb27000dbaef0000000000000000001c8002000400104dec0000000200000001000000180000fefe6d0000208003000400144dec000000020000001800000000bb800000001300000000001c8004000400104dec000000020000001400000000065f00000000";
-    const AVIO_INPUT: &str = "fffe007c4a190000001dc1fffe50692e417564696e6174650008000110000000001c800100040010473d0000ffffb21f0000000000000000000000000024800000040004473d00000010000000010010000000aa0007efaf0000000000000000001c800200040010473d0000000200000000000000180000a3a40000";
-    const AVIO_AES3: &str = "fffe00b8a43b0000001dc1fffe53ef37417564696e6174650008000110000000001c8001000400107bb20000ffff74de00000000000000000000000000248000000400047bb2000000100000000100100000023a0007f6860000000000000000001c8002000400107bb20000000200000002000000180000c1c1fdfd00208003000400147bb2000000020000001800000000bb800000000000000000001c8004000400107bb2000000020000001400000000000000000000";
-    const CONGESTION_41132: &str = "fffe00b824fb0000001dc1fffe50368b417564696e6174650008000110000000001c800100040010a0ac0000ffffa8720000000000000000000000000024800000040004a0ac00000010000000010010000858f6000998fd0000000000000000001c800200040010a0ac0000000200000002000000180000fefefefe0020800300040014a0ac000000020000001800000000bb80000003ee00000000001c800400040010a0ac000000020000001400000000033900000000";
-    // upstream heartbeat_cross_family/a32-1032.json frame 1345
-    const A32_TRAFFIC: &str = "fffe00542dc50000001dc119245c0000417564696e6174650008000110000000002480000004000416e600000010000000010010000b55cc002023f00000000000000000001080010004000416e60000ffff9223";
-    // upstream heartbeat_cross_family/lx-dante-1031.json frame 11
-    const LX_TRAFFIC: &str = "fffe006478590000001dc10812580000417564696e6174650008000110000000003480000004000443190000001000000002001000197eb5001bb62100000000000000000000000000000000000000000000000000108001000400044319000000000000";
 
     #[test]
     fn avio_bluetooth_capture_decodes_every_family() {
@@ -296,19 +161,6 @@ mod tests {
         }
     }
 
-    fn paired(seq: u16, lat: [u32; 2], late: [u32; 2]) -> Vec<u8> {
-        let mut a = hex("00208003000400140000000000020000001800000000bb800000000000000000");
-        a[8..10].copy_from_slice(&seq.to_be_bytes());
-        a[24..28].copy_from_slice(&lat[0].to_be_bytes());
-        a[28..32].copy_from_slice(&lat[1].to_be_bytes());
-        let mut b = hex("001c8004000400100000000000020000001400000000000000000000");
-        b[8..10].copy_from_slice(&seq.to_be_bytes());
-        b[20..24].copy_from_slice(&late[0].to_be_bytes());
-        b[24..28].copy_from_slice(&late[1].to_be_bytes());
-        a.extend_from_slice(&b);
-        a
-    }
-
     #[test]
     fn health_keeps_zero_based_flow_indices_and_refuses_partial_values() {
         let mut r = paired(0x406F, [0, 18], [0, 7]);
@@ -356,55 +208,6 @@ mod tests {
         let mut conmon = good.clone();
         conmon[1] = 0xFF;
         assert!(matches!(parse_heartbeat(&conmon), Err(ProtocolError::Unexpected { .. })));
-    }
-
-    // upstream responses/tests/conmon.rs + tests/fixtures/interface_statistics
-    const STATS_A32: &str = "ffff008c001400000200000000010000417564696e6174650724004000000000000100240010000000140000000000010000000000000000000000070003002c0044005c0000000000000000000000000000000000000001000003e80000000000000000000000000000000001000001000003e8000000000000000000000000000000000101000000000000";
-    const STATS_LX: &str = "ffff0074688a0000001dc10812580000417564696e61746507240040000000000002002400400010001400000000000100000000000000000000000700010028002067380014cba8000000000000000000000001000003e800010044000000000000000000000000000000000000000000000000";
-    const STATS_AVIO: &str = "ffff00589ed40000001dc1fffe50368b417564696e6174650738004000000000000100240010000000140000000000010000000000000000000000030001002800085fd80009926d00000000000000000000000100000064";
-    const STATS_AD4D: &str = "ffff005800220000000eddfd4e130000417564696e617465072e004000000000000100240010000000140000000000010000000000000000000000070001002800169e8c00070964000000000000000000000001000003e8";
-
-    #[test]
-    fn interface_statistics_captures() {
-        let a32 = parse_interface_statistics(&hex(STATS_A32)).unwrap();
-        assert_eq!(a32, vec![InterfaceTraffic { index: 0, speed_mbps: Some(1000), ..Default::default() }]);
-        let lx = parse_interface_statistics(&hex(STATS_LX)).unwrap();
-        assert_eq!(lx.len(), 2);
-        assert_eq!(lx[0].tx_bits_per_second, 0x0020_6738 * 8);
-        assert_eq!(lx[0].rx_bits_per_second, 0x0014_CBA8 * 8);
-        assert_eq!(lx[0].speed_mbps, Some(1000));
-        assert_eq!((lx[1].index, lx[1].speed_mbps), (1, Some(0)));
-        let avio = parse_interface_statistics(&hex(STATS_AVIO)).unwrap();
-        assert_eq!(avio[0].tx_bits_per_second, 0x0008_5FD8 * 8);
-        assert_eq!(avio[0].speed_mbps, Some(100));
-        let ad4d = parse_interface_statistics(&hex(STATS_AD4D)).unwrap();
-        assert_eq!(ad4d[0].rx_bits_per_second, 0x0007_0964 * 8);
-        // Not the 0x0040 message → Unexpected; a heartbeat → Unexpected.
-        let mut other = hex(STATS_AD4D);
-        other[27] = 0x41;
-        assert!(parse_interface_statistics(&other).is_err());
-        assert!(parse_interface_statistics(&hex(AVIO_INPUT)).is_err());
-    }
-
-    #[test]
-    fn interface_statistics_skips_group_without_selected_record() {
-        let mut d = hex(STATS_A32);
-        d[84] = 1; // selected record's discriminator gains a high half
-        let parsed = parse_interface_statistics(&d).unwrap();
-        assert!(parsed.is_empty());
-    }
-
-    #[test]
-    fn simulator_encoder_round_trips() {
-        let eui = [0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0x50, 0x36, 0x8B];
-        let d = encode_heartbeat(9, eui, -222_222, &[0x6D, 0xFE], &[0x00]);
-        let hb = parse_heartbeat(&d).unwrap();
-        assert_eq!(hb.sequence, 9);
-        assert_eq!(hb.mac, Some([0x00, 0x1D, 0xC1, 0x50, 0x36, 0x8B]));
-        assert_eq!(hb.clock_offset_ppb, Some(-222_222));
-        assert_eq!(hb.signal, vec![(Direction::Tx, 1, true), (Direction::Tx, 2, false), (Direction::Rx, 1, true)]);
-        let bare = encode_heartbeat(1, eui, 0, &[], &[]);
-        assert!(parse_heartbeat(&bare).unwrap().signal.is_empty());
     }
 
     #[test]

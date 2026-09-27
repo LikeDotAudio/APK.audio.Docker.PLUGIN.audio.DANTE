@@ -45,7 +45,9 @@
 
 mod consts;
 mod envelope;
+mod health;
 mod identity;
+mod parse;
 mod presence;
 mod records;
 mod values;
@@ -53,81 +55,12 @@ mod values;
 pub use consts::*;
 pub use envelope::{Record, records};
 pub use identity::mac_from_eui64;
+pub use parse::parse_heartbeat;
 pub use presence::SignalPresence;
 pub use values::{FlowHealth, Heartbeat, InterfaceTraffic};
 
 use super::ProtocolError;
 use super::bytes::{read_u16, read_u32};
-use identity::{eui_of, hex_id};
-use records::{clock_offset, flow_latency, interface_traffic, late_packets, signal_presence};
-use std::collections::BTreeMap;
-
-// ── the parser ────────────────────────────────────────────────────────────
-
-/// Decode one heartbeat datagram. Fails only on a broken envelope or record
-/// chain; every malformed record inside is dropped whole.
-pub fn parse_heartbeat(data: &[u8]) -> Result<Heartbeat, ProtocolError> {
-    let recs = records(data)?;
-    let eui = eui_of(data);
-    let mut hb = Heartbeat {
-        sequence: read_u16(data, 4).unwrap_or(0),
-        device_id: eui.as_ref().map(hex_id),
-        mac: eui.as_ref().and_then(mac_from_eui64),
-        ..Heartbeat::default()
-    };
-    let mut flows: BTreeMap<u16, FlowHealth> = BTreeMap::new();
-    let mut health_ok = true;
-    for rec in recs {
-        match rec.record_type {
-            RECORD_INTERFACE_TRAFFIC => {
-                if let Some(list) = interface_traffic(rec.bytes) {
-                    hb.interfaces = list; // last valid record wins
-                }
-            }
-            RECORD_CLOCK_OFFSET => {
-                if let Some(ppb) = clock_offset(rec.bytes) {
-                    hb.clock_offset_ppb = Some(ppb);
-                }
-            }
-            RECORD_SIGNAL_PRESENCE => {
-                if let Some(chs) = signal_presence(rec.bytes) {
-                    hb.signal_raw.extend(chs);
-                }
-            }
-            RECORD_FLOW_LATENCY => match flow_latency(rec.bytes) {
-                Some((rate, entries)) => {
-                    for (idx, samples) in entries {
-                        let f = flows.entry(idx).or_insert_with(|| FlowHealth { flow_index: idx, ..Default::default() });
-                        f.latency_samples = Some(samples);
-                        f.sample_rate = Some(rate);
-                        f.latency_ns = Some(((u64::from(samples) * 1_000_000_000) + u64::from(rate) / 2) / u64::from(rate));
-                    }
-                }
-                None => health_ok = false,
-            },
-            RECORD_LATE_PACKETS => match late_packets(rec.bytes) {
-                Some(entries) => {
-                    for (idx, n) in entries {
-                        flows.entry(idx).or_insert_with(|| FlowHealth { flow_index: idx, ..Default::default() }).late_packets = Some(n);
-                    }
-                }
-                None => health_ok = false,
-            },
-            _ => {}
-        }
-    }
-    // Connection health is only trusted whole and only with a real identity
-    // (the reference refuses partial vectors and anonymous health).
-    if health_ok && hb.device_id.is_some() {
-        hb.health = flows.into_values().collect();
-    }
-    hb.signal = hb
-        .signal_raw
-        .iter()
-        .filter_map(|(d, ch, raw)| SignalPresence::classify(*raw).has_signal().map(|s| (*d, *ch, s)))
-        .collect();
-    Ok(hb)
-}
 
 // ── conmon 0x0040 interface statistics ────────────────────────────────────
 

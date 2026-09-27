@@ -1,7 +1,7 @@
-# APK:plugin:DANTE — Dante discovery — mDNS (Audinate service tags) and SAP, one container.
-#     COMPOSE_PROFILES=discovery docker compose -f 'APK:PODS/POD:APK_THICK/APK:plugin:DANTE/Docker/docker-compose.yml' up -d --build
+# PLUGIN:DANTE — Dante discovery — mDNS (Audinate service tags) and SAP, one container.
+#     COMPOSE_PROFILES=discovery docker compose -f 'PODS/POD:THICK/plugin/PLUGIN:DANTE/Docker/docker-compose.yml' up -d --build
 # Normally started with the other plugins, by node role (see discovery):
-#     COMPOSE_PROFILES=discovery,l2 docker compose -f 'APK:PODS/POD:APK_THICK/discovery/Docker/docker-compose.yml' up -d
+#     COMPOSE_PROFILES=discovery,l2 docker compose -f 'PODS/POD:THICK/discovery/Docker/docker-compose.yml' up -d
 # The image, the capability floor, the broker variables and the healthcheck are
 # the base service in discovery/Docker/plugin-base.yml; this file says
 # only what is THIS plugin's. No bind mounts, so no `bind:` sub-key to carry.

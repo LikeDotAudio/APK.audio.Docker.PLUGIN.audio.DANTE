@@ -41,7 +41,24 @@
 //! heartbeat_interface_traffic,signal_presence}.rs`, `responses/conmon.rs`
 //! (`parse_interface_statistics_status`), and the Python
 //! `dante/{metering,heartbeat_connection_health,interface_statistics}.py`.
-//! Every test below uses bytes captured from real devices by that project.
+//! Every test in this folder uses bytes captured from real devices by that
+//! project.
+//!
+//! | File                   | Owns                                                  |
+//! |------------------------|-------------------------------------------------------|
+//! | `consts`               | protocol id, header size, record types, conmon 0x0040 |
+//! | `values`               | `InterfaceTraffic`, `FlowHealth`, `Heartbeat`         |
+//! | `presence`             | `SignalPresence`: what one presence byte means        |
+//! | `envelope`             | `Record`, `records`: envelope check + record chain    |
+//! | `identity`             | EUI-64 → device id and MAC                            |
+//! | `records/`             | the five per-record decoders and their shape checks   |
+//! | `health`               | latency + late-packet vectors → `FlowHealth`          |
+//! | `parse`                | `parse_heartbeat`: identify, fold records, finish     |
+//! | `interface_statistics` | `parse_interface_statistics` (conmon 0x0040)          |
+//! | `encode`               | `encode_heartbeat` for the simulator                  |
+//! | `fixtures` (test)      | captured packets and record builders                  |
+//! | `parse_tests` (test)   | `parse_heartbeat` against captures and hand records   |
+//! | `fuzz_tests` (test)    | garbage never panics                                  |
 
 mod consts;
 mod encode;

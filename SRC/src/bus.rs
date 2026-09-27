@@ -40,86 +40,37 @@
 //! the meaning did not change, so nothing downstream has to move at once.
 
 mod channel_leaves;
+mod command;
 mod device_leaves;
+mod events;
 mod flow_leaves;
 mod format;
+mod meter_gate;
 mod publication;
+mod read_only;
 #[cfg(test)]
 mod test_support;
 mod topics;
 
 pub use channel_leaves::{channel_leaves, CHANNEL_KEYS};
+pub use command::{parse_command, rejection_json, result_json};
 pub use device_leaves::{control_leaves, device_leaves, manufacturer_of, model_of, sighting_of, CONTROL_KEYS, DEVICE_KEYS};
+pub use events::{event_json, event_kind, meters_json};
 pub use flow_leaves::{flow_leaves, flow_summary, FLOW_KEYS, FLOW_SUMMARY_KEY, SLOT_KEYS};
 pub use format::latency_ms;
+pub use meter_gate::MeterGate;
 pub use publication::{spawn_publisher, Publication};
+pub use read_only::{is_write, ReadOnly};
 pub use topics::*;
 
-use crate::flowview::{self, direction_word, FlowView};
+use crate::flowview::{self, FlowView};
 use crate::hooks::{Event, Hook};
-use crate::model::{Advertisement, Command, CommandOutcome, Device, DeviceKey, Direction, Subscription};
+use crate::model::{Advertisement, Device, DeviceKey, Direction, Subscription};
 use apkaudio_contracts::presence;
-use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
-
-/// The stable snake-case word for an event kind — what `Event` JSON's `kind`
-/// carries and what a subscriber switches on.
-pub fn event_kind(event: &Event) -> &'static str {
-    match event {
-        Event::DeviceAppeared(_) => "device_appeared",
-        Event::DeviceUpdated(_) => "device_updated",
-        Event::DeviceLeft(_) => "device_left",
-        Event::DeviceRenamed { .. } => "device_renamed",
-        Event::ChannelsChanged { .. } => "channels_changed",
-        Event::SubscriptionChanged { .. } => "subscription_changed",
-        Event::Metering { .. } => "metering",
-        Event::CommandCompleted(_) => "command_completed",
-        Event::ControlError { .. } => "control_error",
-    }
-}
-
-/// One `Event` topic payload. `None` for `Metering`, which goes to `meters`.
-///
-/// Small on purpose: the device's whole state is on its retained `snapshot`,
-/// so an event says WHAT happened and to whom, not everything about it.
-pub fn event_json(event: &Event, ts: u64) -> Option<Value> {
-    let kind = event_kind(event);
-    let body = match event {
-        Event::Metering { .. } => return None,
-        Event::DeviceAppeared(d) | Event::DeviceUpdated(d) | Event::DeviceLeft(d) => {
-            json!({ "device": d.name, "online": d.online })
-        }
-        Event::DeviceRenamed { old, device } => json!({ "device": device.name, "old": old }),
-        Event::ChannelsChanged { device, direction } => {
-            json!({ "device": device, "direction": direction_word(*direction) })
-        }
-        Event::SubscriptionChanged { before, now, rx_device, rx_channel } => {
-            json!({ "device": rx_device, "rx_channel": rx_channel, "before": before, "now": now })
-        }
-        Event::CommandCompleted(o) => {
-            json!({ "device": o.command.target(), "command": o.command, "ok": o.ok, "detail": o.detail })
-        }
-        Event::ControlError { device, detail } => json!({ "device": device, "detail": detail }),
-    };
-    let mut body = body;
-    if let Value::Object(map) = &mut body {
-        map.insert("kind".into(), json!(kind));
-        map.insert("ts".into(), json!(ts));
-    }
-    Some(body)
-}
-
-/// The `meters` payload: `{device, ts, levels:[{direction, channel, dbfs}]}`.
-pub fn meters_json(device: &str, levels: &[(Direction, u16, f32)], ts: u64) -> Value {
-    let levels: Vec<Value> = levels
-        .iter()
-        .map(|(d, ch, db)| json!({ "direction": direction_word(*d), "channel": ch, "dbfs": db }))
-        .collect();
-    json!({ "device": device, "ts": ts, "levels": levels })
-}
 
 /// The whole routing matrix, one list, in a stable order so an unchanged
 /// matrix serialises to the same bytes and dedups away.
@@ -127,91 +78,6 @@ pub fn routing_of<'a>(per_device: impl IntoIterator<Item = &'a Vec<Subscription>
     let mut all: Vec<Subscription> = per_device.into_iter().flatten().cloned().collect();
     all.sort_by(|a, b| (&a.rx_device, a.rx_channel).cmp(&(&b.rx_device, b.rx_channel)));
     all
-}
-
-/// A command payload, decoded. Accepts one `model::Command` object; an
-/// optional `"id"` beside `"op"` is echoed on the result so a caller can match
-/// answers to questions (serde ignores it when decoding the command itself).
-pub fn parse_command(payload: &[u8]) -> Result<(Command, Option<Value>), String> {
-    let value: Value = serde_json::from_slice(payload).map_err(|e| format!("not JSON: {e}"))?;
-    let id = value.get("id").cloned();
-    let command: Command = serde_json::from_value(value).map_err(|e| format!("not a dante command: {e}"))?;
-    Ok((command, id))
-}
-
-/// The result payload: the outcome, plus the caller's `id` when it sent one.
-pub fn result_json(outcome: &CommandOutcome, id: Option<&Value>) -> Value {
-    let mut v = serde_json::to_value(outcome).unwrap_or_else(|_| json!({ "ok": outcome.ok, "detail": outcome.detail }));
-    if let (Value::Object(map), Some(id)) = (&mut v, id) {
-        map.insert("id".into(), id.clone());
-    }
-    v
-}
-
-/// A payload that did not decode still gets an answer — silence would leave
-/// the sender unable to tell a typo from a dead plugin.
-pub fn rejection_json(why: &str, id: Option<&Value>) -> Value {
-    let mut v = json!({ "ok": false, "detail": why });
-    if let (Value::Object(map), Some(id)) = (&mut v, id) {
-        map.insert("id".into(), id.clone());
-    }
-    v
-}
-
-// ── Read-only mode ────────────────────────────────────────────────────────
-
-/// Does this command change the device? `Refresh` only reads — it asks the
-/// device the same questions interrogation already asks — so it is allowed on
-/// a watched-only network; everything else writes.
-pub fn is_write(command: &Command) -> bool {
-    !matches!(command, Command::Refresh { .. })
-}
-
-/// The veto that makes this controller a watcher. Registered when
-/// `control_enabled = false`; refuses every write before it reaches the wire,
-/// whichever door it came in by (MQTT, the house `outgoing/command`, the CLI
-/// using the same `Hooks`). A hook rather than an `if` in the intake so the
-/// refusal is the SAME code path as any other policy veto and shows up in the
-/// outcome's `detail` as `read_only: …`.
-pub struct ReadOnly;
-
-impl Hook for ReadOnly {
-    fn name(&self) -> &str {
-        "read_only"
-    }
-    fn before_command(&self, command: &Command, _target: Option<&Device>) -> Result<(), String> {
-        if is_write(command) {
-            Err("control_enabled = false in config.ini — this controller only watches".to_string())
-        } else {
-            Ok(())
-        }
-    }
-}
-
-// ── Metering gate ─────────────────────────────────────────────────────────
-
-/// At most one `meters` publish per device per `interval`. Heartbeat and
-/// metering arrive many times a second per device; the bus is not a meter
-/// bridge, and a GUI redraws a bar fine at a few hertz.
-#[derive(Debug)]
-pub struct MeterGate {
-    interval: Duration,
-    last: HashMap<DeviceKey, Instant>,
-}
-
-impl MeterGate {
-    pub fn new(interval: Duration) -> Self {
-        Self { interval, last: HashMap::new() }
-    }
-    pub fn admit(&mut self, device: &str, now: Instant) -> bool {
-        match self.last.get(device) {
-            Some(prev) if now.saturating_duration_since(*prev) < self.interval => false,
-            _ => {
-                self.last.insert(device.to_string(), now);
-                true
-            }
-        }
-    }
 }
 
 // ── The hook ──────────────────────────────────────────────────────────────
@@ -554,6 +420,7 @@ impl Hook for BusHook {
 mod tests {
     use super::*;
     use super::test_support::*;
+    use serde_json::Value;
 
     #[test]
     fn an_unchanged_device_publishes_nothing_the_second_time() {
@@ -637,66 +504,6 @@ mod tests {
         let v: Value = serde_json::from_slice(&out[0].payload).unwrap();
         assert_eq!(v["levels"][0]["dbfs"], -18.0);
         assert!(event_json(&ev, 0).is_none());
-    }
-
-    #[test]
-    fn a_meter_gate_opens_again_after_its_interval() {
-        let mut g = MeterGate::new(Duration::from_millis(100));
-        let t = Instant::now();
-        assert!(g.admit("a", t));
-        assert!(!g.admit("a", t + Duration::from_millis(50)));
-        assert!(g.admit("b", t));
-        assert!(g.admit("a", t + Duration::from_millis(150)));
-    }
-
-    #[test]
-    fn a_command_decodes_and_its_id_is_echoed() {
-        let (c, id) = parse_command(
-            br#"{"op":"subscribe","id":"q7","rx_device":"Desk","rx_channel":3,"tx_device":"Stagebox","tx_channel":"Ch1"}"#,
-        )
-        .unwrap();
-        assert_eq!(c.target(), "Desk");
-        let outcome = CommandOutcome { command: c, ok: true, detail: "success".into() };
-        let v = result_json(&outcome, id.as_ref());
-        assert_eq!(v["id"], "q7");
-        assert_eq!(v["command"]["op"], "subscribe");
-        assert!(parse_command(b"not json").is_err());
-        assert!(parse_command(br#"{"op":"format_the_disk"}"#).is_err());
-        assert_eq!(rejection_json("nope", None)["ok"], false);
-    }
-
-    #[test]
-    fn read_only_refuses_writes_and_allows_refresh() {
-        let ro = ReadOnly;
-        assert!(ro.before_command(&Command::Identify { device: "Desk".into() }, None).is_err());
-        assert!(ro.before_command(&Command::Unsubscribe { rx_device: "Desk".into(), rx_channel: 1 }, None).is_err());
-        assert!(ro.before_command(&Command::Refresh { device: "Desk".into() }, None).is_ok());
-        // Through the registry the refusal names the hook.
-        let hooks = crate::hooks::Hooks::new();
-        hooks.add(std::sync::Arc::new(ReadOnly));
-        let why = hooks.check(&Command::Identify { device: "Desk".into() }, None).unwrap_err();
-        assert!(why.starts_with("read_only: "), "{why}");
-    }
-
-    #[test]
-    fn every_event_but_metering_has_a_kind_and_a_device() {
-        let events = [
-            Event::DeviceAppeared(desk()),
-            Event::DeviceRenamed { old: "A".into(), device: desk() },
-            Event::ChannelsChanged { device: "Desk".into(), direction: Direction::Tx },
-            Event::ControlError { device: "Desk".into(), detail: "timeout".into() },
-            Event::CommandCompleted(CommandOutcome {
-                command: Command::Identify { device: "Desk".into() },
-                ok: false,
-                detail: "read_only: no".into(),
-            }),
-        ];
-        for e in &events {
-            let v = event_json(e, 42).unwrap();
-            assert_eq!(v["kind"], event_kind(e));
-            assert_eq!(v["ts"], 42);
-            assert_eq!(v["device"], "Desk");
-        }
     }
 
     // ── Flows ──────────────────────────────────────────────────────────────

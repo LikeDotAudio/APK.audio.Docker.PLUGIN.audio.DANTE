@@ -183,7 +183,7 @@ Stagebox tx-1  unicast  127.0.0.11:14337  48000 Hz  24-bit  -> Desk
 ## Tests
 
 ```sh
-cd PODS/POD:THICK/discovery/SRC
+cd PODS/POD.THICK/DISCOVERY.Engine/SRC
 cargo test -p apkaudio-dante            # codec against captured bytes, controller, bus, sim
 ```
 

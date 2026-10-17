@@ -2,12 +2,12 @@
 name = "apkaudio-dante"
 version = "0.1.0"
 edition.workspace = true
-workspace = "../../../discovery/SRC"
+workspace = "../../../DISCOVERY.Engine/SRC"
 
 [dependencies]
 # The container entry point in src/bin/apk-dante.rs (PLAN-3316.01).
-apk-plugin-runner = { path = "../../../discovery/SRC/RUNNER" }
-apkaudio-contracts = { path = "../../../BareMetal/SRC/contracts/rust" }
+apk-plugin-runner = { path = "../../../DISCOVERY.Engine/SRC/RUNNER" }
+apkaudio-contracts = { path = "../../../NODE.BareMetal/SRC/contracts/rust" }
 mdns-sd = "0.20"
 rumqttc = "0.24"
 serde = { version = "1", features = ["derive"] }
@@ -17,7 +17,7 @@ socket2 = "0.6"
 # `manufacturer` is what the device says about itself (mf=PreSonus in its TXT).
 # `vendor` is who IEEE gave the OUI to. They can differ — an OEM board in
 # someone else's box — so both are published rather than one chosen.
-apkaudio-maclookup = { path = "../../../LIBRARY/lib:MAC_LOOKUP/SRC" }
+apkaudio-maclookup = { path = "../../../LIBRARY/LIB.MAC_LOOKUP/SRC" }
 # The SAP payload is an SDP record — the same grammar RAVENNA announces over
 # RTSP — so the parser is shared rather than written twice.
-apkaudio-ravenna = { path = "../../PLUGIN:RAVENNA/SRC" }
+apkaudio-ravenna = { path = "../../PLUGIN.RAVENNA/SRC" }

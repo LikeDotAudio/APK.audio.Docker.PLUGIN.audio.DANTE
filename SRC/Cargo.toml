@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2024"
 [dependencies]
 # The container entry point in src/bin/apk-dante.rs (PLAN-3316.01).
-apk-plugin-runner = { git = "https://github.com/LikeDotAudio/APK.plugin.SDK", tag = "sdk-v0.1" }
-apkaudio-contracts = { git = "https://github.com/LikeDotAudio/APK.plugin.SDK", tag = "sdk-v0.1" }
+apk-plugin-runner = { git = "https://github.com/LikeDotAudio/APK.plugin.SDK", tag = "sdk-v0.3" }
+apkaudio-contracts = { git = "https://github.com/LikeDotAudio/APK.plugin.SDK", tag = "sdk-v0.3" }
 mdns-sd = "0.20"
 rumqttc = "0.24"
 serde = { version = "1", features = ["derive"] }

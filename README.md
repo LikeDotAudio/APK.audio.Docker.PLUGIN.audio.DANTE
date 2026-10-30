@@ -4,13 +4,16 @@ A Dante **controller** in Rust — discovery, interrogation, routing (subscripti
 
 | | |
 |---|---|
-| **Recipe** | `Docker/docker-compose.yml` — no Dockerfile: it runs a binary from the shared plugin image built by `APK:discovery` |
-| **Source** | `SRC/` (this repository — https://github.com/LikeDotAudio/APK.audio.Docker.PLUGIN.audio.DANTE.git) — lib `apkaudio_dante`, bins `apk-dante` (the container) and `dante-ctl` (CLI) |
+| **Recipe** | `Docker/docker-compose.yml` — no Dockerfile: it `extends:` the `plugin-host` service in `PODS/POD.THICK/DISCOVERY.Engine/Docker/plugin-base.yml` and runs one binary from the shared `apk-plugins:local` image (target `plugins` of `DISCOVERY.Engine/Docker/Dockerfile`) |
+| **Container** | `Plugin-DANTE`, compose project `apk-audio`, `network_mode: host` |
+| **Source** | `SRC/` (this repository — https://github.com/LikeDotAudio/APK.audio.Docker.PLUGIN.audio.DANTE.git) — crate `apkaudio-dante` (a member of the `DISCOVERY.Engine/SRC` Cargo workspace), lib `apkaudio_dante`, bins `apk-dante` (the container) and `dante-ctl` (CLI) |
 | **Profile** | `discovery` |
 | **Talks to** | the broker; Dante devices over UDP (ARC 4440, CMC 8800, settings 8700); multicast heartbeat 224.0.0.233:8708 and conmon 224.0.0.231:8702 (listen only) |
 | **Default** | **read-only** — `control_enabled = false` in `SRC/config.ini` |
 
-Was a thread in `orchestrator/src/workers/discovery.rs` (a browse loop); moved into its own container by PLAN-3316.01; grew into a controller since. Host networking: mDNS and multicast do not cross a bridge. AES67/SAP is **not** here — `apkaudio-sap` owns 239.255.255.255:9875 (`SRC/src/lib.rs` says why).
+`src/bin/apk-dante.rs` is one line: `apk_plugin_runner::main!(token = "dante", …, run = [run_controller_agent])`. The runner (`DISCOVERY.Engine/SRC/RUNNER`) owns the broker session, the retained config, the last will, telemetry, the self test and the watchdog (an agent that returns or panics exits the container non-zero). The controller was a browse-loop thread in the old orchestrator; it moved into its own container by PLAN-3316.01 and grew into a controller since. Host networking: mDNS and multicast do not cross a bridge.
+
+AES67/SAP **listening** is not here — `apkaudio-sap` owns 239.255.255.255:9875 and two binds on one port starve the second (`SRC/src/lib.rs` says why). `src/sap.rs` is kept as a socket-free RFC 2974 parser only, exercised by a unit test and the self test.
 
 Protocol knowledge is ported from [chris-ritsen/network-audio-controller](https://github.com/chris-ritsen/network-audio-controller) (public domain), with its captured-byte fixtures as ground truth.
 
@@ -38,6 +41,7 @@ MQTT …/dante/Command, …/dante/outgoing/command ─► execute ─► …/Com
 | `hooks` | the `Event` vocabulary, the `Hook` trait, the `Hooks` registry |
 | `bus` | every MQTT topic and payload; `BusHook`, `ReadOnly`, command decoding |
 | `flowview` | each flow with the channels inside it, names resolved across devices (`FlowView`) — what `Flows` and `dante-ctl flows` show |
+| `sap` | an RFC 2974 SAP datagram parser — no socket, no listener (see above) |
 | `sim` | a virtual device on loopback for tests and the CLI (legacy or modern flow generation; `sim::link` puts sims on one network so a route sets up the transmitter's flow) |
 
 ### Flows
@@ -187,7 +191,28 @@ cd PODS/POD.THICK/DISCOVERY.Engine/SRC
 cargo test -p apkaudio-dante            # codec against captured bytes, controller, bus, sim
 ```
 
-The self test (`outgoing/selftest_run`, depth `self`) also checks that a captured ARC reply parses, a truncated one is refused, and the read-only veto holds.
+The self test (`src/self_test.rs`, run through the runner's `outgoing/selftest_run`) checks, without a socket: the self-test topics and both command doors build, `config.ini` still names `dante`, the SAP parser refuses a short packet, a captured ARC device-name reply parses, a truncated one is refused, and the read-only veto refuses every write.
+
+Last checked 2026-10-30: `cargo test -p apkaudio-dante` — 228 passed (2 ignored), `dante-ctl` 3, `sim_protocol` 8; `dante-ctl --sim flows` prints the example above.
+
+## Console
+
+`SRC/gui/manifest.json` declares two families in tree `7_Device_Consoles`: `dante` (tab `0_Dante`, `gui/dante/dante.json`) and `dante_channels` (tab `1_Dante_Channels`, `gui/dante_channels/dante_channels.json`).
+
+## Philosophy
+
+What this code actually does, and where it does it.
+
+* **Read-only until someone at the rig says otherwise.** `control_enabled = false` ships, every unreadable setting falls back to the default that does less, and the veto sits in front of the wire for every door — `SRC/config.ini`, `Settings::from_ini` (`src/lib.rs`), `bus::ReadOnly` (`src/bus/read_only.rs`).
+* **Sans-IO protocol, one owner of sockets.** `protocol::*` turns bytes into values and never opens a socket; `transport` is the only module that does — `src/protocol/`, `src/transport/`.
+* **Captured bytes are ground truth.** Codec tests run against fixtures captured from devices and from network-audio-controller — `src/protocol/*/fixtures.rs`, with fuzz sweeps in `*/fuzz_tests.rs`.
+* **Hooks are the seam; the controller does not know MQTT exists.** `BusHook` and `ReadOnly` are ordinary hooks; a panicking hook is contained — `src/hooks.rs`, `src/bus/hook/`.
+* **A command is an event, never state.** Retained commands are ignored on both doors (`src/lib.rs`), and every payload is answered, a non-command included (`src/bus/command.rs`).
+* **A steady device puts nothing on the bus.** Retained leaves are deduplicated, published from one thread, and cleared with a zero-length retained publish when a flow or a renamed device goes — `src/bus/hook/`, `src/bus/publication.rs`.
+* **Ask in the generation the device claims, remember what answered.** Legacy and modern flow commands are tried in order of what the device advertised — `src/protocol/flows/generation.rs`.
+* **One socket, one owner.** No SAP listener here; heartbeat and conmon are joined with SO_REUSEPORT so the discovery engine's sniffers keep their copy — `src/lib.rs`, `src/transport/multicast.rs`.
+* **Fill the gap, and say it was filled.** Channels learned from the other end of a flow are flagged `inferred` — `src/flowview.rs`.
+* **Identity is the MAC.** Presence retires the name-based id once the MAC (the device's serial) is known — `src/bus/hook/device.rs`.
 
 ---
 

@@ -17,6 +17,8 @@ AES67/SAP **listening** is not here — `apkaudio-sap` owns 239.255.255.255:9875
 
 Protocol knowledge is ported from [chris-ritsen/network-audio-controller](https://github.com/chris-ritsen/network-audio-controller) (public domain), with its captured-byte fixtures as ground truth.
 
+**Wiki:** [Documentation/README.md](Documentation/README.md) — principles (with the code that keeps each), architecture, delivery.
+
 ## Controller
 
 ```text

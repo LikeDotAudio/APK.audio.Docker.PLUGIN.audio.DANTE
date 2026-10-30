@@ -13,7 +13,7 @@ How to use it and how it works inside. The repo [README](../../README.md) carrie
 
 ## Entry points
 
-- `src/bin/apk-dante.rs` — `apk_plugin_runner::main!(token = "dante", lib = apkaudio_dante, run = [run_controller_agent], panels = [dante])` — each device's `dante` panel is retained at `APK.audio/System/Gui/Panels/dante-<device>` (`device_depth: 1`); `dante_channels` is per channel and is not presented by the runner.
+- `src/bin/apk-dante.rs` — `apk_plugin_runner::main!(token = "dante", lib = apkaudio_dante, run = [run_controller_agent], panels = [dante, dante_channels])` — each device's `dante` panel is retained at `APK.audio/System/Gui/Panels/dante-<device>` (`device_depth: 1`) and each channel's `dante_channels` panel at `dante-<device>-Channel-<n>` (`device_path: "+/Channel/+"` in `gui/manifest.json`).
 - `src/bin/dante-ctl.rs` — a CLI over the same library, `--sim` for the loopback simulator, `--json` for `FlowView`.
 - `src/lib.rs:205` `run_controller_agent` — reads `Settings`, starts the `ControllerHandle` on a `UdpTransport`, adds `ReadOnly` (when control is off) and `BusHook`, feeds it mDNS, heartbeat and conmon, takes commands off MQTT, ticks the runner.
 

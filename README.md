@@ -199,7 +199,7 @@ Last checked 2026-10-30: `cargo test -p apkaudio-dante` — 228 passed (2 ignore
 
 ## Console
 
-`SRC/gui/manifest.json` declares two families in tree `7_Device_Consoles`: `dante` (tab `0_Dante`, `gui/dante/dante.json`) and `dante_channels` (tab `1_Dante_Channels`, `gui/dante_channels/dante_channels.json`).
+`SRC/gui/manifest.json` declares two families in tree `7_Device_Consoles`: `dante` (tab `0_Dante`, `gui/dante/dante.json`) and `dante_channels` (tab `1_Dante_Channels`, `gui/dante_channels/dante_channels.json`). `apk-dante.rs` names `panels = [dante, dante_channels]`: each device's panel is retained at `APK.audio/System/Gui/Panels/dante-<device>` (`device_depth: 1`) and each channel's at `dante-<device>-Channel-<n>` (`device_path: "+/Channel/+"`); a channel whose `last_online` reads offline has its panel emptied.
 
 ## Philosophy
 

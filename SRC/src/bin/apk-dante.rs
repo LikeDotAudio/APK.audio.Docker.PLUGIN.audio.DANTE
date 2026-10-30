@@ -6,8 +6,8 @@
 //! `run_controller_agent` is what that loop grew into. Whether it may WRITE to
 //! devices is `control_enabled` in config.ini (read-only by default).
 
-// `panels = [dante]`: every Dante device presents its own panel, retained at
-// `APK.audio/System/Gui/Panels/dante-<device>` (`device_depth: 1`, the tree is
-// `Device/<device>/<field>`). `dante_channels` is per channel, a level below
-// the device, and the simple binder has no per-channel shape; it stays out.
-apk_plugin_runner::main!(token = "dante", lib = apkaudio_dante, run = [run_controller_agent], panels = [dante]);
+// `panels = [dante, dante_channels]`: every Dante device presents its own panel,
+// retained at `APK.audio/System/Gui/Panels/dante-<device>` (`device_depth: 1`,
+// the tree is `Device/<device>/<field>`), and every channel its own at
+// `dante-<device>-Channel-<n>` (`device_path: "+/Channel/+"`).
+apk_plugin_runner::main!(token = "dante", lib = apkaudio_dante, run = [run_controller_agent], panels = [dante, dante_channels]);

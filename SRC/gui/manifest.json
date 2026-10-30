@@ -10,6 +10,7 @@
     "tree": "7_Device_Consoles"
   },
   "dante_channels": {
+    "device_path": "+/Channel/+",
     "tab": "1_Dante_Channels",
     "tree": "7_Device_Consoles"
   }

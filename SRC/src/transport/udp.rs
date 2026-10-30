@@ -188,8 +188,17 @@ mod tests {
         let err = t.request(LO, port, 9, &packet(9, 0x1000), Duration::from_millis(80));
         assert_eq!(err, Err(TransportError::Timeout));
         assert!(started.elapsed() >= Duration::from_millis(240));
-        let sends = seen.try_iter().count()
-            + seen.recv_timeout(Duration::from_millis(100)).iter().count();
+        // The fake device records on its own thread, which can lag the
+        // request under a loaded `cargo test --workspace`: wait for each
+        // datagram rather than counting what has landed so far.
+        let mut sends = 0;
+        while seen.recv_timeout(Duration::from_secs(2)).is_ok() {
+            sends += 1;
+            if sends == 3 {
+                break;
+            }
+        }
+        sends += seen.recv_timeout(Duration::from_millis(100)).iter().count();
         assert_eq!(sends, 3, "1 attempt + 2 retries");
     }
 

@@ -1,6 +1,6 @@
 // Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
-//! Every topic name this crate publishes or listens on, under [`ROOT`] —
+//! Every topic name this crate publishes or listens on, under [`root`] —
 //! including the two command doors.
 
 use apkaudio_contracts::topics::sanitize_segment;
@@ -8,12 +8,20 @@ use apkaudio_contracts::topics::sanitize_segment;
 /// The module token — the `{proto}` segment and the `[section]` in config.ini.
 pub const MODULE: &str = "dante";
 
-/// Everything this crate publishes lives under here.
-pub const ROOT: &str = "APK.audio/System/Protocols/dante";
+/// Everything this crate publishes lives under here:
+/// `APK.audio/System/Protocols/dante`, built by the contract
+/// (`topics::protocols`, RP-07) rather than typed, so the root cannot drift
+/// from the grammar. Built once; every topic below hangs off it.
+pub fn root() -> &'static str {
+    static ROOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        apkaudio_contracts::topics::protocols(MODULE, &[]).expect("`dante` is a legal topic segment")
+    })
+}
 
 /// `…/dante/Device/{sanitized name}`.
 pub fn device_prefix(device: &str) -> String {
-    format!("{ROOT}/Device/{}", sanitize_segment(device))
+    format!("{}/Device/{}", root(), sanitize_segment(device))
 }
 
 /// `…/dante/Device/{device}/Channel/{channel}`.
@@ -30,12 +38,12 @@ pub fn meters_topic(device: &str) -> String {
 }
 
 pub fn routing_topic() -> String {
-    format!("{ROOT}/Routing")
+    format!("{}/Routing", root())
 }
 
 /// The whole network's flows, channel names resolved.
 pub fn flows_topic() -> String {
-    format!("{ROOT}/Flows")
+    format!("{}/Flows", root())
 }
 
 /// `…/dante/Device/{device}/Flow/{tx|rx}-{id}`.
@@ -44,7 +52,7 @@ pub fn flow_prefix(device: &str, key: &str) -> String {
 }
 
 pub fn event_topic() -> String {
-    format!("{ROOT}/Event")
+    format!("{}/Event", root())
 }
 
 /// The OLD command door, `…/dante/Command` — DEPRECATED (2026-10-30 audit).
@@ -58,12 +66,12 @@ pub fn event_topic() -> String {
 /// found none outside this repo's own docs. `Command/result` is NOT deprecated:
 /// it answers both doors.
 pub fn command_topic() -> String {
-    format!("{ROOT}/Command")
+    format!("{}/Command", root())
 }
 
 /// Where every command's outcome is answered — whichever door it came in by.
 pub fn command_result_topic() -> String {
-    format!("{ROOT}/Command/result")
+    format!("{}/Command/result", root())
 }
 
 /// THE CANONICAL command door: `…/dante/outgoing/command`, from

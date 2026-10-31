@@ -17,5 +17,6 @@ socket2 = "0.6"
 # someone else's box — so both are published rather than one chosen.
 apkaudio-maclookup = { git = "https://github.com/LikeDotAudio/APK.plugin.protocol.MAC_LOOKUP", rev = "7ba39dd001fea80828ac310280fc3b4b5c180cb3" }
 # The SAP payload is an SDP record — the same grammar RAVENNA announces over
-# RTSP — so the parser is shared rather than written twice.
-apkaudio-ravenna = { git = "https://github.com/LikeDotAudio/APK.plugin.discovery.RAVENNA", rev = "55ff760df3027f4ddf0000735da9e1404d9f541a" }
+# RTSP — so the parser is shared rather than written twice. `default-features =
+# false` takes the shared readers only (no RAVENNA browse agent, no mDNS).
+apkaudio-ravenna = { git = "https://github.com/LikeDotAudio/APK.plugin.discovery.RAVENNA", rev = "2695d405016ad408488a155cc28299096f188ec6", default-features = false }

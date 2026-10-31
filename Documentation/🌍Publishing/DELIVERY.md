@@ -47,4 +47,4 @@ PLUGIN.DANTE is one container (`Plugin-DANTE`) in the shared plugin image `apk-p
 - **Compose `extends` into DISCOVERY.Engine** — Kept by design: the house plugin pattern (engine `[patch]` + `members/` links, one `--locked` plugin image); reason written in PRINCIPLES.md.
 
 Tested: `cd PODS/POD.THICK/DISCOVERY.Engine/SRC && cargo test -p apkaudio-dante` — 229 + 21 tests pass (2 ignored).
-
+- **Shared crates by published tag** — `apkaudio-maclookup` repinned from `rev = "7ba39dd…"` to `tag = "maclookup-v0.2.0"` (published by W03) and `apkaudio-ravenna` to `tag = "ravenna-v0.2.0"`; a standalone `git archive HEAD` build runs `cargo test` green against the GitHub tags, and the workspace `cargo test -p` still passes.

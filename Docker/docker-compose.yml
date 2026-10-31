@@ -27,6 +27,10 @@ services:
     # WHAT THIS IS, said by the container itself (PLAN-3409.01): DockTor reads
     # these with docker inspect, so its purpose and endpoint panes keep no list.
     labels:
+      # HOW THE DISCOVERY ENGINE RAISES IT (ROAD-3437 step 3A): its launch table
+      # is these two labels, equal to config.ini [dante] raise/serves (check.sh raise-labels).
+      audio.apk.raise: "on-sighting"
+      audio.apk.serves: "dante"
       audio.apk.purpose: "Dante discovery: mDNS service tags and SAP"
       audio.apk.purpose.what: "apk-dante on host networking, listening for Audinate mDNS service tags and SAP announcements and publishing the Dante devices and flows it finds."
       audio.apk.purpose.why: "mDNS and SAP multicast do not cross a Docker bridge, which is why it is on the host. Without it the bench cannot see the Dante devices on the audio network."

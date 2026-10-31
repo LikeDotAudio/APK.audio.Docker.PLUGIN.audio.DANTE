@@ -6,7 +6,7 @@ How to use it and how it works inside. The repo [README](../../README.md) carrie
 
 ## Using it
 
-1. Start it on a node with the `discovery` role (DockTor `K8:runner.py up`), or alone: `COMPOSE_PROFILES=discovery docker compose -f 'PODS/POD.THICK/PLUGINS/PLUGIN.DANTE/Docker/docker-compose.yml' up -d`.
+1. Start it on a node with the `discovery` role (DockTor `K8.runner.py up`), or alone: `COMPOSE_PROFILES=discovery docker compose -f 'PODS/POD.THICK/PLUGINS/PLUGIN.DANTE/Docker/docker-compose.yml' up -d`.
 2. Watch `APK.audio/System/Protocols/dante/#`: `Device/{name}/…` leaves, `Routing`, `Flows`, `Event`; consoles `dante` and `dante_channels` draw them (`gui/manifest.json`).
 3. Control (only with `control_enabled = true`): publish a JSON command (`subscribe`, `unsubscribe`, `set_device_name`, `set_sample_rate`, …) on `…/dante/Command` or `…/dante/outgoing/command`; read `…/dante/Command/result`.
 4. Without a network: `dante-ctl --sim flows` runs the controller against simulated devices.

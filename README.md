@@ -31,7 +31,7 @@ metering  UDP 8751 (only if enabled) ─► feed_metering
                  │ hooks::Event
                  ├─► ReadOnly  veto        (when control_enabled = false)
                  └─► BusHook ─► publisher thread ─► MQTT
-MQTT …/dante/Command, …/dante/outgoing/command ─► execute ─► …/Command/result
+MQTT …/dante/outgoing/command (+ deprecated …/dante/Command) ─► execute ─► …/Command/result
 ```
 
 | Module | Owns |
@@ -109,8 +109,8 @@ Everything under `APK.audio/System/Protocols/dante/`. `{name}` is the device nam
 | `Routing` | yes | JSON `[model::Subscription]` — the whole matrix, every online receiver, sorted by `(rx_device, rx_channel)` |
 | `Flows` | yes | JSON `[flowview::FlowView]` — every online device's flows, channel names resolved: `{"device","key":"rx-1","id","direction","multicast","address","port","sample_rate","encoding","latency_us","peer","channels":[1,2],"inferred","slots":[{"slot":1,"channel":1,"name":"01","source":"Kick@Stagebox"}]}`, sorted by device, TX before RX, id |
 | `Event` | no | `{"kind","device","ts",…}` one per hook event except metering. Kinds: `device_appeared`, `device_updated`, `device_left`, `device_renamed` (+`old`), `channels_changed` (+`direction`), `subscription_changed` (+`rx_channel`,`before`,`now`), `command_completed` (+`command`,`ok`,`detail`), `control_error` (+`detail`) |
-| `Command` | **must not be** | JSON `model::Command` — the intake |
-| `outgoing/command` | **must not be** | the same JSON — the house `baremetal_io` one-shot door |
+| `outgoing/command` | **must not be** | JSON `model::Command` — THE command door (the house `baremetal_io` one-shot mailbox) |
+| `Command` | **must not be** | DEPRECATED (2026-10-30): the same JSON, still accepted and logged once; removed at crate 0.2.0 once nothing publishes to it |
 | `Command/result` | no | JSON `CommandOutcome` + your `id` if you sent one |
 
 Presence, unchanged: `APK.audio/Discovery/dante/{deviceId}` through `apk_plugin_runner::presence` — seen on appear/update, gone on departure, the name-based id retired once the MAC (the device's serial) is known.
@@ -137,7 +137,7 @@ One JSON object, `"op"` names the command; an optional `"id"` is echoed on the r
 ```
 
 ```sh
-mosquitto_pub -t 'APK.audio/System/Protocols/dante/Command' \
+mosquitto_pub -t 'APK.audio/System/Protocols/dante/outgoing/command' \
   -m '{"op":"subscribe","id":"q1","rx_device":"Desk","rx_channel":3,"tx_device":"Stagebox","tx_channel":"Ch1"}'
 mosquitto_sub -t 'APK.audio/System/Protocols/dante/Command/result'
 # {"command":{…},"ok":true,"detail":"success","id":"q1"}

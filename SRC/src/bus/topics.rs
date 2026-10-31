@@ -47,7 +47,16 @@ pub fn event_topic() -> String {
     format!("{ROOT}/Event")
 }
 
-/// The contract's command topic. A JSON `model::Command` lands here.
+/// The OLD command door, `…/dante/Command` — DEPRECATED (2026-10-30 audit).
+///
+/// The canonical door is [`house_command_topic`] (`…/dante/outgoing/command`,
+/// the `baremetal_io` mailbox every module has). This one is still listened on
+/// so nothing that learned it breaks, and a command arriving here is logged
+/// once per process as deprecated. REMOVAL PLAN: drop it from the subscription
+/// at this crate's 0.2.0, once a census (`grep -rn 'dante/Command'` over the
+/// monorepo, excluding `Command/result`) finds no publisher — on 2026-10-30 it
+/// found none outside this repo's own docs. `Command/result` is NOT deprecated:
+/// it answers both doors.
 pub fn command_topic() -> String {
     format!("{ROOT}/Command")
 }
@@ -57,7 +66,7 @@ pub fn command_result_topic() -> String {
     format!("{ROOT}/Command/result")
 }
 
-/// The house form: `…/dante/outgoing/command`, from
+/// THE CANONICAL command door: `…/dante/outgoing/command`, from
 /// `apkaudio_contracts::baremetal_io`, which classes `command` as a one-shot
 /// (never retained). Both doors take the same JSON; the house one exists so a
 /// generic bare-metal controller reaches this module without knowing Dante.
@@ -65,6 +74,11 @@ pub fn command_result_topic() -> String {
 /// [`command_result_topic`].
 pub fn house_command_topic() -> Option<String> {
     apkaudio_contracts::baremetal_io::module_outgoing(MODULE, "command").ok().map(|(t, _)| t)
+}
+
+/// Is `topic` the deprecated door ([`command_topic`])?
+pub fn is_deprecated_command_topic(topic: &str) -> bool {
+    topic == command_topic()
 }
 
 /// Is `topic` one of the two command doors?
@@ -86,5 +100,7 @@ mod tests {
         assert!(is_command_topic("APK.audio/System/Protocols/dante/Command"));
         assert!(is_command_topic("APK.audio/System/Protocols/dante/outgoing/command"));
         assert!(!is_command_topic("APK.audio/System/Protocols/dante/Command/result"));
+        assert!(is_deprecated_command_topic("APK.audio/System/Protocols/dante/Command"));
+        assert!(!is_deprecated_command_topic("APK.audio/System/Protocols/dante/outgoing/command"));
     }
 }

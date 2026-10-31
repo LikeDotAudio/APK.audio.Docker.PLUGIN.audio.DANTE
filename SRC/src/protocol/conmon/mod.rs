@@ -89,7 +89,7 @@ pub use clock_status::*;
 pub use configurable::*;
 pub use consts::*;
 pub use header::{Origin, encode_packet};
-pub use identity::{device_id_from_mac, device_mac_from_id, format_mac};
+pub use identity::{device_id_from_mac, device_mac_from_id};
 pub use lock::*;
 pub use notification::*;
 pub use requests::*;

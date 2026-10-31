@@ -193,7 +193,7 @@ impl Inner {
             let d = &mut entry.device;
             let before = d.clone();
             if let (None, Some(mac)) = (&d.mac, hb.mac) {
-                d.mac = Some(registry::format_mac(mac));
+                d.mac = Some(apkaudio_maclookup::Mac::from_octets(mac).lower());
             }
             if let Some(c) = hb.clock {
                 d.clock = c;

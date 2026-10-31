@@ -10,7 +10,7 @@ use super::super::wire::errors::{malformed, truncated};
 use super::clock_control::clock_revision_supported;
 use super::consts::{MSG_CLOCK_STATUS, VERSION_AT, VERSION_DEVICE};
 use super::header::{encode_packet, expect};
-use super::identity::{device_id_from_mac, format_mac, mac_at};
+use super::identity::{device_id_from_mac, mac_at};
 use crate::model::ClockStatus;
 
 /// The clock record, as far as a controller needs it. Port of upstream
@@ -63,7 +63,7 @@ impl ClockDetail {
             "lost" | "synchronizing" => Some(false),
             _ => None,
         };
-        let leader_id = self.grandmaster_uuid.filter(|m| *m != [0; 6]).map(|m| format_mac(&m));
+        let leader_id = self.grandmaster_uuid.filter(|m| *m != [0; 6]).map(|m| apkaudio_maclookup::Mac::from_octets(m).lower());
         ClockStatus {
             role: role.to_owned(),
             preferred_leader: self.preferred_leader,

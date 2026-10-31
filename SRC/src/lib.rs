@@ -213,15 +213,12 @@ pub fn run_controller_agent(mqtt_host: &str, mqtt_port: u16) {
     );
 
     // ── Broker ────────────────────────────────────────────────────────────
-    // A process id in the client id, the runner's rule: two sessions under one
-    // id kick each other off, silently, for ever.
-    let mut opts =
-        rumqttc::MqttOptions::new(format!("apkaudio-dante-{}", std::process::id()), mqtt_host, mqtt_port);
-    opts.set_keep_alive(Duration::from_secs(30));
-    if let Some((username, password)) = apkaudio_contracts::broker_auth::credentials() {
-        opts.set_credentials(username, password);
-    }
-    let (mqtt_client, mut connection) = rumqttc::Client::new(opts, 256);
+    // One session, the runner's (`apk_plugin_runner::session`): a client id
+    // unique per node AND process (two sessions under one id kick each other
+    // off, silently, for ever), APK_MQTT_USERNAME/PASSWORD, keep-alive 30 s,
+    // and `paced` turning every connection error into a broker_backoff wait.
+    let (mqtt_client, mut connection) =
+        apk_plugin_runner::session::Session::new("dante", "controller").to(mqtt_host, mqtt_port).capacity(256).connect();
     let out = bus::spawn_publisher(mqtt_client.clone());
 
     // Command intake: the drain thread only forwards payloads; a worker runs
@@ -233,11 +230,9 @@ pub fn run_controller_agent(mqtt_host: &str, mqtt_port: u16) {
         std::thread::Builder::new()
             .name("dante:mqtt".into())
             .spawn(move || {
-                apkaudio_contracts::broker_backoff::drain(
-                    "dante",
-                    connection.iter(),
-                    |e| matches!(e, rumqttc::ConnectionError::ConnectionRefused(_)),
-                    |event| match event {
+                let mut warned_old_door = false;
+                for event in apk_plugin_runner::session::paced("dante:controller", &mut connection) {
+                    match event {
                         rumqttc::Event::Incoming(rumqttc::Packet::ConnAck(_)) => {
                             for door in &doors {
                                 let _ = client.try_subscribe(door.clone(), rumqttc::QoS::AtLeastOnce);
@@ -247,12 +242,20 @@ pub fn run_controller_agent(mqtt_host: &str, mqtt_port: u16) {
                             // A RETAINED command is refused: it would re-fire on
                             // every reconnect — the baremetal_io one-shot rule.
                             if bus::is_command_topic(&p.topic) && !p.retain {
+                                if bus::is_deprecated_command_topic(&p.topic) && !warned_old_door {
+                                    warned_old_door = true;
+                                    eprintln!(
+                                        "⚠️  [DANTE] a command came in on the DEPRECATED door {} — publish to {} instead; the old door goes at 0.2.0",
+                                        p.topic,
+                                        bus::house_command_topic().unwrap_or_default()
+                                    );
+                                }
                                 let _ = cmd_tx.send(p.payload.to_vec());
                             }
                         }
                         _ => {}
-                    },
-                );
+                    }
+                }
             })
             .ok();
     }

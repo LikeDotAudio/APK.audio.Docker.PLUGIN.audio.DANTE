@@ -32,3 +32,18 @@ At run time: the runner's self test on `…/dante/outgoing/selftest_run` (no soc
 - The monorepo CI builds and tests nothing here (`.github/workflows/ci.yml` only deploys the website).
 - No registry: the image is built on each bench.
 - Control against real Dante hardware, and turning `control_enabled` on for a rig, are manual.
+
+## Delivered from the 2026-10-30 audit
+
+PLUGIN.DANTE is one container (`Plugin-DANTE`) in the shared plugin image `apk-plugins:local`, built from the DISCOVERY.Engine workspace.
+
+- **CI pinned to the SDK tag** — `.github/workflows/ci.yml` calls `plugin-ci.yml@sdk-v0.5`, the same tag `SRC/Cargo.toml` takes the runner and contracts by. Release tags for this crate stay open (needs owner). Standalone CI of the adopted compose needs the next SDK tag to carry `plugin-volumes.yml`.
+- **One canonical command door** — `…/dante/outgoing/command` (house `baremetal_io`) is canonical; `…/dante/Command` is marked deprecated in `src/bus/topics.rs`, `config.ini` and the README, still accepted and logged once per process (`src/lib.rs`), removal at crate 0.2.0 once a census finds no publisher (none in the monorepo on 2026-10-30). `Command/result` answers both. Verified by `bus::topics::tests::topics_follow_the_contract`.
+- **MQTT session from the runner** — the hand-built `MqttOptions` + credentials + `broker_backoff::drain` block in `run_controller_agent` is `apk_plugin_runner::session::Session::new("dante", "controller")…connect()` read through `session::paced` (ConnAck re-subscribe unchanged); client id is now `apk-dante-controller-<node>-<pid>-<nonce>`. The retained publisher thread stays (its retained QoS 1 policy is not the runner's unkept one — PRINCIPLES.md). Standalone build needs the next SDK tag.
+- **Shared MAC type** — `transport/local_mac.rs` `parse_mac` and the two lowercase `format_mac`s (`controller/registry.rs`, `protocol/conmon/identity.rs`, re-export dropped from `protocol::conmon`) are gone; `apkaudio_maclookup::Mac::parse_any` / `Mac::from_octets(m).lower()` instead (handoff from W03-libs). Standalone needs the repin after `maclookup-v0.2.0`.
+- **DeviceRecord contract test** — `bus::device_leaves::tests::the_presence_document_is_a_contract_device_record` round-trips the presence document through the schema-generated `DeviceRecord` and, in the monorepo, checks it against `contracts/schemas/DeviceRecord.schema.json` (every required key, no undeclared key). Flow and channel leaves are not DeviceRecords; their shapes stay pinned by the `bus/` leaf tests.
+- **Volumes from the shared fragment** — the copied `apk-audio-logs` / `mac-lookup-cache` block is replaced by `include: ../../../DISCOVERY.Engine/Docker/plugin-volumes.yml`; `COMPOSE_PROFILES=discovery docker compose -f PODS/POD.THICK/PLUGINS/PLUGIN.DANTE/Docker/docker-compose.yml config -q` passes.
+- **Compose `extends` into DISCOVERY.Engine** — Kept by design: the house plugin pattern (engine `[patch]` + `members/` links, one `--locked` plugin image); reason written in PRINCIPLES.md.
+
+Tested: `cd PODS/POD.THICK/DISCOVERY.Engine/SRC && cargo test -p apkaudio-dante` — 229 + 21 tests pass (2 ignored).
+

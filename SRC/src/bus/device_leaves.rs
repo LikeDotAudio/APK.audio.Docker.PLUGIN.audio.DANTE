@@ -208,4 +208,40 @@ mod tests {
         let leaves: BTreeMap<_, _> = device_leaves(&d, 16, 0).into_iter().collect();
         assert_eq!(leaves["channels"], "16");
     }
+
+    /// The presence document this plugin files (`Discovery/dante/{deviceId}`)
+    /// is a DeviceRecord: it must survive the schema-generated type (which
+    /// refuses a bad deviceId, protocol, status or timestamp), carry every key
+    /// the schema REQUIRES and no key it does not declare. In the monorepo the
+    /// schema file itself is read, so a schema change fails here; built alone
+    /// (no `contracts/` above the repo) the typed round trip still runs.
+    #[test]
+    fn the_presence_document_is_a_contract_device_record() {
+        use apkaudio_contracts::device_record::DeviceRecord;
+        let mut d = desk();
+        d.mac = Some("00:1d:c1:0a:0b:ff".into());
+        d.firmware_version = Some("4.2.1".into());
+        let record = sighting_of(&d).record(1_700_000_000_000).expect("a Dante sighting is a valid record");
+        let doc = serde_json::to_value(&record).unwrap();
+        let back: DeviceRecord = serde_json::from_value(doc.clone()).expect("round-trips the schema type");
+        assert_eq!(serde_json::to_value(&back).unwrap(), doc);
+        assert_eq!(doc["protocol"], "dante");
+        assert_eq!(doc["serial"], "00:1d:c1:0a:0b:ff", "identity = MAC once known, never the IP");
+
+        let schema = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../../contracts/schemas/DeviceRecord.schema.json");
+        let Ok(text) = std::fs::read_to_string(&schema) else {
+            eprintln!("(standalone: {} absent — typed check only)", schema.display());
+            return;
+        };
+        let schema: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let fields = doc.as_object().unwrap();
+        for key in schema["required"].as_array().unwrap() {
+            assert!(fields.contains_key(key.as_str().unwrap()), "missing required {key}");
+        }
+        let declared = schema["properties"].as_object().unwrap();
+        for key in fields.keys() {
+            assert!(declared.contains_key(key), "{key} is not a DeviceRecord property");
+        }
+    }
 }

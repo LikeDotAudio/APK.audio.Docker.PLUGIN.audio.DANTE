@@ -37,20 +37,8 @@ pub fn mac_of_iface(iface: &str) -> Option<[u8; 6]> {
         return None;
     }
     let text = std::fs::read_to_string(format!("/sys/class/net/{iface}/address")).ok()?;
-    parse_mac(&text).filter(|m| m.iter().any(|b| *b != 0))
-}
-
-/// "aa:bb:cc:dd:ee:ff" → bytes.
-fn parse_mac(text: &str) -> Option<[u8; 6]> {
-    let mut mac = [0u8; 6];
-    let mut parts = text.trim().split(':');
-    for slot in &mut mac {
-        *slot = u8::from_str_radix(parts.next()?, 16).ok()?;
-    }
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(mac)
+    // The one MAC grammar (LIB.MAC_LOOKUP `Mac::parse_any`), not a local copy.
+    apkaudio_maclookup::Mac::parse_any(text.trim()).filter(|m| !m.is_zero()).map(|m| m.octets())
 }
 
 /// Longest-prefix match over `/proc/net/route` text. Addresses and masks are
@@ -142,11 +130,12 @@ mod tests {
     }
 
     #[test]
-    fn parse_mac_accepts_sysfs_text_only() {
-        assert_eq!(parse_mac("00:1d:c1:0a:0b:ff\n"), Some([0x00, 0x1d, 0xc1, 0x0a, 0x0b, 0xff]));
-        assert_eq!(parse_mac("00:1d:c1:0a:0b"), None);
-        assert_eq!(parse_mac("00:1d:c1:0a:0b:ff:01"), None);
-        assert_eq!(parse_mac("zz:1d:c1:0a:0b:ff"), None);
+    fn sysfs_mac_text_is_read_by_the_shared_grammar() {
+        let parse = |t: &str| apkaudio_maclookup::Mac::parse_any(t.trim()).map(|m| m.octets());
+        assert_eq!(parse("00:1d:c1:0a:0b:ff\n"), Some([0x00, 0x1d, 0xc1, 0x0a, 0x0b, 0xff]));
+        assert_eq!(parse("00:1d:c1:0a:0b"), None);
+        assert_eq!(parse("00:1d:c1:0a:0b:ff:01"), None);
+        assert_eq!(parse("zz:1d:c1:0a:0b:ff"), None);
     }
 
     const ROUTE: &str = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT

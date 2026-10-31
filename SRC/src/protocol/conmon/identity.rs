@@ -1,14 +1,10 @@
 // Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
-//! The 8-byte sender field ⇄ MAC, and MAC formatting.
+//! The 8-byte sender field ⇄ MAC. Formatting is the shared
+//! `apkaudio_maclookup::Mac` (`.lower()` for this plugin's `aa:bb:…` spelling).
 
 pub(super) fn mac_at(d: &[u8], at: usize) -> Option<[u8; 6]> {
     d.get(at..at.checked_add(6)?)?.try_into().ok()
-}
-
-/// `aa:bb:cc:dd:ee:ff`.
-pub fn format_mac(mac: &[u8; 6]) -> String {
-    mac.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
 }
 
 /// The 8-byte sender field a controller (or the simulator) writes: MAC + `0000`.

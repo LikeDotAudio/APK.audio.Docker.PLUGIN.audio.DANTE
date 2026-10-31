@@ -80,10 +80,6 @@ pub(super) fn device_of_fullname(fullname: &str) -> &str {
     instance.split_once('@').map(|(_, d)| d).unwrap_or(instance)
 }
 
-pub(super) fn format_mac(mac: [u8; 6]) -> String {
-    mac.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
-}
-
 /// The part of a device that `DeviceUpdated` is about: everything except the
 /// channel maps and routes (they have their own events) and the timestamps
 /// that move on every sighting.
@@ -156,7 +152,7 @@ impl Registry {
     }
 
     pub fn find_by_mac(&self, mac: [u8; 6]) -> Option<u64> {
-        let text = format_mac(mac);
+        let text = apkaudio_maclookup::Mac::from_octets(mac).lower();
         self.entries
             .iter()
             .find(|(_, e)| e.device.mac.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(&text)))
@@ -245,7 +241,7 @@ impl Registry {
         }
         // `_netaudio-cmc` TXT `id` is the MAC + `0000` — a MAC without ARP.
         if d.mac.is_none() && service == "cmc" {
-            d.mac = non_empty("id").and_then(|id| crate::browser::mac_from_cmc_id(&id)).map(format_mac);
+            d.mac = non_empty("id").and_then(|id| crate::browser::mac_from_cmc_id(&id)).map(|m| apkaudio_maclookup::Mac::from_octets(m).lower());
         }
         let reachable_now = d.primary_address().is_some();
         let interrogate = reachable_now

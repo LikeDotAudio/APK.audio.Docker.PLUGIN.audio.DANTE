@@ -33,6 +33,11 @@ At run time: the runner's self test on `…/dante/outgoing/selftest_run` (no soc
 - No registry: the image is built on each bench.
 - Control against real Dante hardware, and turning `control_enabled` on for a rig, are manual.
 
+## Delivered 2026-10-31: portable file names (no `:` `|` or case twins)
+
+- The monorepo now checks out on Windows and macOS: no tracked name holds `<>:"|?*`, a trailing dot or space, a device name or a case-only twin. Colon folders became dot folders (the POD.x convention).
+- References to the renamed folders updated (`K8.runner.py`). Docs/comments only, no behaviour change.
+
 ## Delivered from the 2026-10-30 audit
 - **Release tag `dante-v0.1.0`** — pushed 2026-10-31 with the owner's go-ahead.
 

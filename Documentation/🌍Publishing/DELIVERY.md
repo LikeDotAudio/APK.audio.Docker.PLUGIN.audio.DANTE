@@ -34,6 +34,7 @@ At run time: the runner's self test on `…/dante/outgoing/selftest_run` (no soc
 - Control against real Dante hardware, and turning `control_enabled` on for a rig, are manual.
 
 ## Delivered from the 2026-10-30 audit
+- **Release tag `dante-v0.1.0`** — pushed 2026-10-31 with the owner's go-ahead.
 
 PLUGIN.DANTE is one container (`Plugin-DANTE`) in the shared plugin image `apk-plugins:local`, built from the DISCOVERY.Engine workspace.
 

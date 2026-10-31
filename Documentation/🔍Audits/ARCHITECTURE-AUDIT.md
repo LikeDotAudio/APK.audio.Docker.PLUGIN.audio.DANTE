@@ -37,3 +37,5 @@ Score key: 3 meets the standard · 2 minor gaps · 1 significant gaps · 0 absen
 5. **Open — needs owner: release tags.** Package `version = "0.1.0"` and no git tags; CI is pinned to `plugin-ci.yml@sdk-v0.5` now, but tagging this crate's releases is a publish the owner does. Smoke: [SMOKE.md](../%F0%9F%A7%A9Manual%20and%20Artifacts/SMOKE.md) (pushed + container healthy) — deployment only; payload shape is unit-tested (DeviceRecord check in `bus/device_leaves.rs`).
 
 Delivered items from this audit are recorded in [🌍Publishing/DELIVERY.md](../%F0%9F%8C%8DPublishing/DELIVERY.md#delivered-from-the-2026-10-30-audit).
+
+- **Needs owner — `maclookup-v0.2.0`.** `apkaudio-maclookup` stays on `rev = "7ba39dd…"` until the owner pushes LIB.MAC_LOOKUP and publishes that tag; then repin (W03 handoff). Workspace builds get the new `Mac` API through the engine `[patch]` today.

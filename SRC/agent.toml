@@ -29,10 +29,11 @@ port = 8197
 # Every key of config.ini's [dante] that code reads: `raise`,
 # `presence_protocols` and `presence_inactive_after_s` by apk-plugin-runner;
 # `control_enabled`, `metering`, `meter_interval_ms`, `heartbeat`,
-# `notifications` and `refresh_interval_s` by lib.rs Settings::from_ini. NOT
-# listed, because nothing reads it: `enabled`. The manifest test asserts
-# unread_config_keys == Some(1).
+# `notifications` and `refresh_interval_s` by lib.rs Settings::from_ini. The
+# manifest test asserts unread_config_keys == Some(0).
+# `enabled` by apk-plugin-runner (module_enabled, ROAD-3478): `false` idles the
+# process — no agent starts — and it reads stub / "disabled in config".
 reads = [
-    "raise", "presence_protocols", "presence_inactive_after_s",
+    "raise", "enabled", "presence_protocols", "presence_inactive_after_s",
     "control_enabled", "metering", "meter_interval_ms", "heartbeat", "notifications", "refresh_interval_s",
 ]

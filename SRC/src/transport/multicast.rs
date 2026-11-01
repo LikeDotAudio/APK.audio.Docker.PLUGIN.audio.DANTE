@@ -80,6 +80,9 @@ impl MulticastListener {
                             if flag.load(Ordering::Relaxed) {
                                 break;
                             }
+                            // TRAFFIC, counted for the loopback telemetry
+                            // (ROAD-3478): one heartbeat / conmon datagram.
+                            apk_plugin_runner::loopback::packet_received();
                             // A panicking callback must not kill the listener.
                             let data = &buf[..len];
                             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

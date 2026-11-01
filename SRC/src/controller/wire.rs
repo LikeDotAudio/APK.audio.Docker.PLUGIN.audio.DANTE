@@ -444,6 +444,8 @@ pub(super) fn spawn_listeners(handle: &ControllerHandle) {
                     let mut buf = vec![0u8; 2048];
                     while !flag.load(Ordering::Relaxed) {
                         if let Ok((n, from)) = socket.recv_from(&mut buf) {
+                            // TRAFFIC (ROAD-3478): one metering datagram from a device.
+                            apk_plugin_runner::loopback::packet_received();
                             let Some(inner) = w.upgrade() else { break };
                             inner.feed_metering(from.ip(), &buf[..n]);
                         }

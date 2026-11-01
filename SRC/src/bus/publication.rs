@@ -41,7 +41,7 @@ pub fn spawn_publisher(client: rumqttc::Client) -> Sender<Publication> {
         .spawn(move || {
             for p in rx {
                 let qos = if p.lossy { rumqttc::QoS::AtMostOnce } else { rumqttc::QoS::AtLeastOnce };
-                let _ = client.publish(p.topic, qos, p.retain, p.payload);
+                apk_plugin_runner::loopback::published(client.publish(p.topic, qos, p.retain, p.payload).is_ok());
             }
         })
         .map(|_| ())

@@ -282,6 +282,7 @@ pub fn run_controller_agent(mqtt_host: &str, mqtt_port: u16) {
         Ok(t) => Arc::new(t.with_retries(0)),
         Err(e) => {
             eprintln!("❌ [DANTE] could not open the control socket: {e}");
+            apk_plugin_runner::loopback::fatal(format!("could not open the control socket: {e}"));
             return;
         }
     };
@@ -350,6 +351,7 @@ pub fn run_controller_agent(mqtt_host: &str, mqtt_port: u16) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("❌ [DANTE] could not start mDNS browsing: {e}");
+            apk_plugin_runner::loopback::fatal(format!("could not start mDNS browsing: {e}"));
             ctl.shutdown();
             return;
         }
@@ -361,12 +363,16 @@ pub fn run_controller_agent(mqtt_host: &str, mqtt_port: u16) {
         apk_plugin_runner::tick();
         match ad_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(ad) => {
+                // TRAFFIC, counted for the loopback telemetry (ROAD-3478): one
+                // mDNS advertisement (or its removal) the browser resolved.
+                apk_plugin_runner::loopback::packet_received();
                 bus_hook.observe(&ad);
                 ctl.feed(ad);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 eprintln!("❌ [DANTE] the mDNS browser stopped");
+                apk_plugin_runner::loopback::fatal("the mDNS browser stopped");
                 break;
             }
         }
@@ -393,7 +399,11 @@ fn spawn_metering_listener(ctl: controller::ControllerHandle) {
         let mut buf = [0u8; 2048];
         loop {
             match socket.recv_from(&mut buf) {
-                Ok((n, from)) => ctl.feed_metering(from.ip(), &buf[..n]),
+                Ok((n, from)) => {
+                    // TRAFFIC (ROAD-3478): one metering datagram from a device.
+                    apk_plugin_runner::loopback::packet_received();
+                    ctl.feed_metering(from.ip(), &buf[..n])
+                }
                 Err(e) => {
                     eprintln!("   ⚠️  [DANTE] metering socket: {e}");
                     return;
@@ -413,6 +423,19 @@ pub fn run_browse_agent(mqtt_host: &str, mqtt_port: u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The manifest the binary compiles in parses, declares the loopback port
+    /// and lists every key of config.ini's [dante] that code reads (ROAD-3478).
+    /// One is read by nothing and honestly counted: `enabled`.
+    #[test]
+    fn the_compiled_in_manifest_parses_and_reads_every_config_key() {
+        let manifest = apkaudio_contracts::embedded_manifest!().expect("agent.toml parses");
+        assert_eq!(manifest.name, "dante");
+        assert_eq!(manifest.telemetry_port, 8197);
+        let config = apk_plugin_runner::ini_to_json(include_str!("../config.ini"));
+        let keys: Vec<&str> = config["dante"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(manifest.unread_config_keys(keys), Some(1), "[dante] keys nothing reads: enabled — and no others");
+    }
     use apkaudio_contracts::topics::sanitize_segment;
     use apkaudio_ravenna::sdp;
 

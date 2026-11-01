@@ -109,6 +109,9 @@ impl UdpTransport {
             }
             let reply = &buf[..len];
             if len >= MIN_MATCHABLE && transaction_id_of(reply) == Some(txn) {
+                // TRAFFIC, counted for the loopback telemetry (ROAD-3478): the
+                // device ANSWERED this request — not every attempt, every reply.
+                apk_plugin_runner::loopback::packet_received();
                 return Ok(Some(reply.to_vec()));
             }
             // a stray or a late reply to an older transaction — keep waiting

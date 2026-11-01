@@ -10,4 +10,8 @@
 // retained at `APK.audio/System/Gui/Panels/dante-<device>` (`device_depth: 1`,
 // the tree is `Device/<device>/<field>`), and every channel its own at
 // `dante-<device>-Channel-<n>` (`device_path: "+/Channel/+"`).
-apk_plugin_runner::main!(token = "dante", lib = apkaudio_dante, run = [run_controller_agent], panels = [dante, dante_channels]);
+//
+// `manifest = "agent.toml"` (ROAD-3478): the manifest is compiled in, and the
+// runner serves `GET /status` / `GET /telemetry` on 127.0.0.1:8197 — `running`
+// until the first mDNS advertisement, ARC reply or heartbeat, `serving` after.
+apk_plugin_runner::main!(token = "dante", lib = apkaudio_dante, run = [run_controller_agent], panels = [dante, dante_channels], manifest = "agent.toml");

@@ -1,0 +1,38 @@
+# Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
+# MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
+#
+# WHAT THIS AGENT IS, compiled into apk-dante by `manifest = "agent.toml"` in
+# src/bin/apk-dante.rs (apkaudio_contracts::embedded_manifest!, ROAD-3478). Not
+# read at run time: the image carries the binary, not this file.
+
+[agent]
+name = "dante"
+kind = "protocol"
+title = "Dante controller"
+status = "live"
+summary = "Browses Dante devices over mDNS, interrogates them over ARC, listens to their heartbeat and conmon multicast and publishes devices, channels and flows; writes to devices only when control_enabled is true."
+
+[telemetry]
+# GET /status and GET /telemetry on 127.0.0.1:8197 (host networking, so this
+# is the node's loopback and NODE.BareMetal's supervisor reads it). A PACKET is
+# one of: an mDNS advertisement or removal the browser resolved (lib.rs
+# run_controller_agent, `Ok(ad)`); an ARC reply that answers a request — each
+# ANSWER, not each attempt (transport/udp.rs wait_for); a heartbeat or conmon
+# multicast datagram (transport/multicast.rs MulticastListener); a metering
+# datagram (lib.rs spawn_metering_listener, controller/wire.rs). `running`
+# until the first, `serving` after; `failed` when the control socket will not
+# open, mDNS browsing will not start or the browser stops. APK_TELEMETRY_PORT
+# moves it; 0 turns it off.
+port = 8197
+
+[config]
+# Every key of config.ini's [dante] that code reads: `raise`,
+# `presence_protocols` and `presence_inactive_after_s` by apk-plugin-runner;
+# `control_enabled`, `metering`, `meter_interval_ms`, `heartbeat`,
+# `notifications` and `refresh_interval_s` by lib.rs Settings::from_ini. NOT
+# listed, because nothing reads it: `enabled`. The manifest test asserts
+# unread_config_keys == Some(1).
+reads = [
+    "raise", "presence_protocols", "presence_inactive_after_s",
+    "control_enabled", "metering", "meter_interval_ms", "heartbeat", "notifications", "refresh_interval_s",
+]

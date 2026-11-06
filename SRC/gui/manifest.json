@@ -7,11 +7,17 @@
   "dante": {
     "device_depth": 1,
     "tab": "0_Dante",
-    "tree": "7_Device_Consoles"
+    "tree": "7_Device_Consoles",
+    "bim": {
+      "part": "protocol/dante"
+    }
   },
   "dante_channels": {
     "device_path": "+/Channel/+",
     "tab": "1_Dante_Channels",
-    "tree": "7_Device_Consoles"
+    "tree": "7_Device_Consoles",
+    "bim": {
+      "part": "protocol/dante-channels"
+    }
   }
 }

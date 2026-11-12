@@ -4,8 +4,8 @@ version = "2.0.0"
 edition = "2024"
 [dependencies]
 # The container entry point in src/bin/apk-dante.rs (PLAN-3316.01).
-apk-plugin-runner = { git = "https://github.com/LikeDotAudio/APK.plugin.SDK", tag = "sdk-v2.3" }
-apkaudio-contracts = { git = "https://github.com/LikeDotAudio/APK.plugin.SDK", tag = "sdk-v2.3" }
+apk-plugin-runner = { git = "https://github.com/LikeDotAudio/APK.plugin.SDK", tag = "sdk-v2.4" }
+apkaudio-contracts = { git = "https://github.com/LikeDotAudio/APK.plugin.SDK", tag = "sdk-v2.4" }
 mdns-sd = "0.20"
 rumqttc = "0.24"
 serde = { version = "1", features = ["derive"] }
@@ -15,8 +15,8 @@ socket2 = "0.6"
 # `manufacturer` is what the device says about itself (mf=PreSonus in its TXT).
 # `vendor` is who IEEE gave the OUI to. They can differ — an OEM board in
 # someone else's box — so both are published rather than one chosen.
-apkaudio-maclookup = { git = "https://github.com/LikeDotAudio/APK.plugin.protocol.MAC_LOOKUP", tag = "maclookup-v2.3.0" }
+apkaudio-maclookup = { git = "https://github.com/LikeDotAudio/APK.plugin.protocol.MAC_LOOKUP", tag = "maclookup-v2.4.0" }
 # The SAP payload is an SDP record — the same grammar RAVENNA announces over
 # RTSP — so the parser is shared rather than written twice. `default-features =
 # false` takes the shared readers only (no RAVENNA browse agent, no mDNS).
-apkaudio-ravenna = { git = "https://github.com/LikeDotAudio/APK.plugin.discovery.RAVENNA", tag = "ravenna-v2.3.0", default-features = false }
+apkaudio-ravenna = { git = "https://github.com/LikeDotAudio/APK.plugin.discovery.RAVENNA", tag = "ravenna-v2.4.0", default-features = false }

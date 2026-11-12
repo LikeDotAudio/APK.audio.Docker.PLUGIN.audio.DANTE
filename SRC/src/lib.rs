@@ -244,7 +244,8 @@ pub fn run_controller_agent(mqtt_host: &str, mqtt_port: u16) {
                             if bus::is_command_topic(&p.topic) && !p.retain {
                                 if bus::is_deprecated_command_topic(&p.topic) && !warned_old_door {
                                     warned_old_door = true;
-                                    eprintln!(
+                                    apk_plugin_runner::elog!(
+                                        warn,
                                         "⚠️  [DANTE] a command came in on the DEPRECATED door {} — publish to {} instead; the old door goes at 0.2.0",
                                         p.topic,
                                         bus::house_command_topic().unwrap_or_default()
@@ -281,7 +282,7 @@ pub fn run_controller_agent(mqtt_host: &str, mqtt_port: u16) {
     let transport: Arc<dyn transport::Transport> = match transport::UdpTransport::new() {
         Ok(t) => Arc::new(t.with_retries(0)),
         Err(e) => {
-            eprintln!("❌ [DANTE] could not open the control socket: {e}");
+            apk_plugin_runner::elog!(error, "❌ [DANTE] could not open the control socket: {e}");
             apk_plugin_runner::loopback::fatal(format!("could not open the control socket: {e}"));
             return;
         }
@@ -323,7 +324,7 @@ pub fn run_controller_agent(mqtt_host: &str, mqtt_port: u16) {
             move |from, bytes| ctl.feed_heartbeat(from, bytes),
         ) {
             Ok(h) => listeners.push(h),
-            Err(e) => eprintln!("   ⚠️  [DANTE] heartbeat 224.0.0.233:8708 not joined: {e}"),
+            Err(e) => apk_plugin_runner::elog!(warn, "   ⚠️  [DANTE] heartbeat 224.0.0.233:8708 not joined: {e}"),
         }
     }
     if settings.notifications {
@@ -335,7 +336,7 @@ pub fn run_controller_agent(mqtt_host: &str, mqtt_port: u16) {
             move |from, bytes| ctl.feed_notification(from, bytes),
         ) {
             Ok(h) => listeners.push(h),
-            Err(e) => eprintln!("   ⚠️  [DANTE] conmon 224.0.0.231:8702 not joined: {e}"),
+            Err(e) => apk_plugin_runner::elog!(warn, "   ⚠️  [DANTE] conmon 224.0.0.231:8702 not joined: {e}"),
         }
     }
 
@@ -350,7 +351,7 @@ pub fn run_controller_agent(mqtt_host: &str, mqtt_port: u16) {
     let browser = match browser::Browser::start(ad_tx) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("❌ [DANTE] could not start mDNS browsing: {e}");
+            apk_plugin_runner::elog!(error, "❌ [DANTE] could not start mDNS browsing: {e}");
             apk_plugin_runner::loopback::fatal(format!("could not start mDNS browsing: {e}"));
             ctl.shutdown();
             return;
@@ -371,7 +372,7 @@ pub fn run_controller_agent(mqtt_host: &str, mqtt_port: u16) {
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                eprintln!("❌ [DANTE] the mDNS browser stopped");
+                apk_plugin_runner::elog!(error, "❌ [DANTE] the mDNS browser stopped");
                 apk_plugin_runner::loopback::fatal("the mDNS browser stopped");
                 break;
             }
@@ -391,7 +392,7 @@ fn spawn_metering_listener(ctl: controller::ControllerHandle) {
     let socket = match std::net::UdpSocket::bind(("0.0.0.0", protocol::CONTROLLER_METERING_PORT)) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("   ⚠️  [DANTE] metering port {} not bound: {e}", protocol::CONTROLLER_METERING_PORT);
+            apk_plugin_runner::elog!(warn, "   ⚠️  [DANTE] metering port {} not bound: {e}", protocol::CONTROLLER_METERING_PORT);
             return;
         }
     };
@@ -405,7 +406,7 @@ fn spawn_metering_listener(ctl: controller::ControllerHandle) {
                     ctl.feed_metering(from.ip(), &buf[..n])
                 }
                 Err(e) => {
-                    eprintln!("   ⚠️  [DANTE] metering socket: {e}");
+                    apk_plugin_runner::elog!(warn, "   ⚠️  [DANTE] metering socket: {e}");
                     return;
                 }
             }

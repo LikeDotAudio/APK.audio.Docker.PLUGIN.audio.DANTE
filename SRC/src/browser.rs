@@ -321,7 +321,7 @@ impl Browser {
                 Ok(r) => r,
                 Err(e) => {
                     // One missing type is not fatal — the others still find devices.
-                    eprintln!("   ⚠️  [DANTE] cannot browse {stype}: {e}");
+                    apk_plugin_runner::elog!(warn, "   ⚠️  [DANTE] cannot browse {stype}: {e}");
                     continue;
                 }
             };

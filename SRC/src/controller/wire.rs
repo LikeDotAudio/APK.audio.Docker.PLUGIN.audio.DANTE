@@ -423,7 +423,7 @@ pub(super) fn spawn_listeners(handle: &ControllerHandle) {
             }
         }) {
             Ok(l) => handle.on_shutdown(move || l.stop()),
-            Err(e) => eprintln!("   ⚠️  [DANTE] {what} listener on {port} failed: {e}"),
+            Err(e) => apk_plugin_runner::elog!(warn, "   ⚠️  [DANTE] {what} listener on {port} failed: {e}"),
         }
     };
     if config.heartbeat {
@@ -453,7 +453,7 @@ pub(super) fn spawn_listeners(handle: &ControllerHandle) {
                 });
                 handle.on_shutdown(move || stop.store(true, Ordering::Relaxed));
             }
-            Err(e) => eprintln!("   ⚠️  [DANTE] metering socket on {CONTROLLER_METERING_PORT} failed: {e}"),
+            Err(e) => apk_plugin_runner::elog!(warn, "   ⚠️  [DANTE] metering socket on {CONTROLLER_METERING_PORT} failed: {e}"),
         }
     }
 }

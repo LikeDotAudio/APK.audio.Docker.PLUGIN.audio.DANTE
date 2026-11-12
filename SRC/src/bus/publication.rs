@@ -45,6 +45,6 @@ pub fn spawn_publisher(client: rumqttc::Client) -> Sender<Publication> {
             }
         })
         .map(|_| ())
-        .unwrap_or_else(|e| eprintln!("❌ [DANTE] publisher thread did not start: {e}"));
+        .unwrap_or_else(|e| apk_plugin_runner::elog!(error, "❌ [DANTE] publisher thread did not start: {e}"));
     tx
 }

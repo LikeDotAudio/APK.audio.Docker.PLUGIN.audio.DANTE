@@ -87,5 +87,13 @@ The binary is built on `apk-plugin-runner` (the `APK.plugin.SDK` repository). Th
 | `dante-ctl` commands | `list`, `show`, `routes`, `flows`, `watch`, `identify`, `subscribe`, `unsubscribe`, `rename`, `set-rate`, `set-latency` | `SRC/src/bin/dante-ctl.rs:89-92`, `:240-282` |
 | Host files read | `/proc/net/route`, `/proc/net/ipv6_route`, `/sys/class/net/{if}/address`: the MAC of the interface that reaches a device | `SRC/src/transport/local_mac.rs:21-32` |
 
+## Names in the source that are not contracts
+
+The source holds these names. Each one is not a contract, for the reason given.
+
+| Name | File and line | Why |
+|---|---|---|
+| `APK.audio/System/Protocols/dante/Device/Metro16/Channel/Ch10` | `SRC/src/bus/channel_leaves.rs:68` | test value in unit test code: instance of pattern `APK.audio/System/Protocols/dante/Device/{name}/Channel/{channel}/{key}` |
+| `APK.audio/System/Protocols/dante/Device/Stagebox/Flow/tx-1` | `SRC/src/bus/hook/flows.rs:80` | test value in unit test code: instance of pattern `APK.audio/System/Protocols/dante/Device/{name}/Flow/{key}` |
 
 *Part of APK.audio. MIT Licence.*

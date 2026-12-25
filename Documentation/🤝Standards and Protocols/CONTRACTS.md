@@ -80,4 +80,12 @@ The binary is built on `apk-plugin-runner` (the `APK.plugin.SDK` repository). Th
 | Presence, retained | `APK.audio/Discovery/dante/{deviceId}`, plus a `presence_topic` leaf beside each device | `DISCOVERY.Engine/SRC/RUNNER/src/presence/mod.rs:4` |
 | Device panels, retained | `APK.audio/System/Gui/Panels/<key>`, built from `gui/manifest.json` and its template | `DISCOVERY.Engine/SRC/RUNNER/src/panels.rs:92` |
 
+## Additions: `dante-ctl` commands and host files
+
+| Contract | Detail | Kept at |
+|---|---|---|
+| `dante-ctl` commands | `list`, `show`, `routes`, `flows`, `watch`, `identify`, `subscribe`, `unsubscribe`, `rename`, `set-rate`, `set-latency` | `SRC/src/bin/dante-ctl.rs:89-92`, `:240-282` |
+| Host files read | `/proc/net/route`, `/proc/net/ipv6_route`, `/sys/class/net/{if}/address`: the MAC of the interface that reaches a device | `SRC/src/transport/local_mac.rs:21-32` |
+
+
 *Part of APK.audio. MIT Licence.*

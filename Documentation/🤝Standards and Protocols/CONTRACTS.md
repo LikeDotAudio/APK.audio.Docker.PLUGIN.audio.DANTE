@@ -96,4 +96,58 @@ The source holds these names. Each one is not a contract, for the reason given.
 | `APK.audio/System/Protocols/dante/Device/Metro16/Channel/Ch10` | `SRC/src/bus/channel_leaves.rs:68` | test value in unit test code: instance of pattern `APK.audio/System/Protocols/dante/Device/{name}/Channel/{channel}/{key}` |
 | `APK.audio/System/Protocols/dante/Device/Stagebox/Flow/tx-1` | `SRC/src/bus/hook/flows.rs:80` | test value in unit test code: instance of pattern `APK.audio/System/Protocols/dante/Device/{name}/Flow/{key}` |
 
+## Additions from the line-by-line audit
+
+Paths follow the convention at the top of this page.
+
+### Ports and sockets
+
+| Contract | Detail | Kept at |
+|---|---|---|
+| UDP ports | ARC 4440, secondary 4455, lock 8002, settings 8700, notifications 8702, heartbeat 8708, control 8800, controller metering 8751, multicast metering 8752; groups 224.0.0.231 and 224.0.0.233 | `src/protocol/mod.rs:37-47` (these lines only were seen, by search) |
+| Sockets | `SO_REUSEADDR`, `SO_REUSEPORT`; metering bound to `0.0.0.0:8751`; metering off when control is off | `src/transport/multicast.rs:109-119`, `src/lib.rs:165`, `:392` |
+| Host files | `/proc/net/fib_trie` for the local address | `src/transport/local_ip.rs:29` |
+| Environment | `APK_PLUGIN_CONFIG`; truthy words for flags | `src/lib.rs:116`, `:155` |
+
+### Payload shapes
+
+| Contract | Detail | Kept at |
+|---|---|---|
+| Device snapshot | the `Device` model; also `Subscription`, `Flow`, clock status, settings, endpoints | `src/model.rs:87-187` |
+| `Routing`, `Flows` | retained arrays of `Subscription` and `FlowView` | `src/bus/hook/routing.rs:13-23`, `src/flowview.rs:38-56` |
+| Subscription status | `none`, `connected_unicast`, `connected_multicast`, `self_loop`, `unresolved`, `in_progress`, `failed`, `unknown` | `src/model.rs:65` |
+| `Event` | kinds `device_appeared`, `device_updated`, `device_left`, `device_renamed`, `channels_changed`, `subscription_changed`, `command_completed`, `control_error` | `src/bus/events.rs:12-54` |
+| `Device/{name}/meters` | `{device, ts, levels:[{direction, channel, dbfs}]}`, QoS 0; other publications retained, QoS 1 | `src/bus/events.rs:58`, `src/bus/hook/mod.rs:146`, `src/bus/publication.rs:37-44` |
+| `Command/result` | `detail` is `success`, `success (confirmed)`, `sent, unconfirmed`, or `vetoed by <hook>` | `src/lib.rs:185-200`, `src/controller/worker.rs:356-366` |
+| Command fields | `subscribe{rx_device, rx_channel, tx_device, tx_channel}`, `unsubscribe{rx_device, rx_channel}`, `set_device_name{device, name}`, `set_channel_name{device, direction, channel, name?}`, `set_latency{latency_us}`, `set_aes67{enabled}`, `set_preferred_leader{enabled}` | `src/model.rs:209-228` |
+| Leaf rules | unknown value is `-`; on leave only `status` = `offline` and `last_online`; a rename clears the old retained tree | `src/bus/hook/device.rs:60-66`, `:98-113` |
+| TXT keys | `mf`, `router_info`, `model`, `arcp_vers`, `id`, `rate`, `enc`/`en`, `latency_ns`, `fpp`, `nchan`, `nred`; service tags `arc`, `cmc`, `dbc`, `chan`, `video` | `src/browser.rs:93-98`, `:234` |
+| Presence | class `Audio Interface`, serial = MAC | `src/bus/device_leaves.rs:134-151` |
+| Panels | `dante` and `dante_channels` (`device_path` `+/Channel/+`) | `gui/manifest.json` |
+
+### Command line and library
+
+| Contract | Detail | Kept at |
+|---|---|---|
+| `dante-ctl` | exit 0, 1, 2; `rx_ch` is a number or a name; `--wait` default 3 s (1 with `--sim`) | `src/bin/dante-ctl.rs:66-119`, `:500-519` |
+| SAP parser | `sap` module | `src/sap.rs:48` |
+| Library | `run_browse_agent`; `ControllerConfig` request timeout 1000 ms, 2 retries, refresh 60 s | `src/lib.rs:51-62`, `:420`, `src/controller.rs:75-84`, `:333-628` |
+| Container | host network, profile `discovery`, binary `apk-dante` | `Docker/docker-compose.yml` |
+
+## Audit coverage
+
+**Read line by line** (43 files): `.gitignore`, `Docker/docker-compose.yml`, `SRC/Cargo.toml`, `SRC/agent.toml`, `SRC/config.ini`, `SRC/gui/manifest.json`, `SRC/src/bin/apk-dante.rs`, `SRC/src/bin/dante-ctl.rs`, `SRC/src/browser.rs`, `SRC/src/bus/channel_leaves.rs`, `SRC/src/bus/command.rs`, `SRC/src/bus/device_leaves.rs`, `SRC/src/bus/events.rs`, `SRC/src/bus/flow_leaves.rs`, `SRC/src/bus/format.rs`, `SRC/src/bus/hook/device.rs`, `SRC/src/bus/hook/flows.rs`, `SRC/src/bus/hook/mod.rs`, `SRC/src/bus/hook/routing.rs`, `SRC/src/bus/meter_gate.rs`, `SRC/src/bus/mod.rs`, `SRC/src/bus/publication.rs`, `SRC/src/bus/read_only.rs`, `SRC/src/bus/topics.rs`, `SRC/src/controller.rs`, `SRC/src/controller/io.rs`, `SRC/src/controller/registry.rs`, `SRC/src/controller/wire.rs`, `SRC/src/controller/worker.rs`, `SRC/src/flowview.rs`, `SRC/src/hooks.rs`, `SRC/src/lib.rs`, `SRC/src/model.rs`, `SRC/src/sap.rs`, `SRC/src/self_test.rs`, `SRC/src/transport/contract.rs`, `SRC/src/transport/local_ip.rs`, `SRC/src/transport/local_mac.rs`, `SRC/src/transport/mock.rs`, `SRC/src/transport/mod.rs`, `SRC/src/transport/multicast.rs`, `SRC/src/transport/packet.rs`, `SRC/src/transport/udp.rs`.
+
+Limit of that reading: blank lines, comment-only `//` lines, lines that hold only a closing bracket, and inline `#[cfg(test)]` modules were left out. A line was cut at 300 characters.
+
+**Scanned by script only** for widget types and topics: `SRC/gui/dante/dante.json`, `SRC/gui/dante_channels/dante_channels.json`.
+
+**Not read:** `SRC/src/protocol/**` (the wire codecs), 79 files.
+
+**Not read:** `SRC/src/sim/**` (the simulator), 18 files.
+
+**Not read:** `SRC/tests/**`, 2 files.
+
+**Not read:** `.github/workflows/ci.yml`, `SRC/src/bus/test_support.rs`, `SRC/src/controller/tests.rs`, `SRC/src/transport/test_support.rs`.
+
 *Part of APK.audio. MIT Licence.*
